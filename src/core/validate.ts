@@ -262,8 +262,9 @@ function check(value: Json, target: View, path: Path, out: Issue[]) {
   }
   for (const key of Object.keys(value)) {
     if (Object.hasOwn(properties, key)) continue;
-    if (isRaw(key)) warning("The field name comes from a variable, so it cannot be checked here", [...path, key]);
-    else error("Unknown field", [...path, key]);
+    if (isRaw(key) || hasPlaceholder(key)) {
+      warning("The field name comes from a variable, so it cannot be checked here", [...path, key]);
+    } else error("Unknown field", [...path, key]);
   }
 }
 

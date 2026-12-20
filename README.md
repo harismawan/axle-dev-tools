@@ -71,8 +71,10 @@ reports that as a problem instead of quoting it behind your back.
 
 A few ways of writing a placeholder cannot be reproduced exactly, for example inside quoted text that runs over
 several lines, or next to a YAML anchor. The editor finds these when it opens the file (it substitutes test
-values the way axle would and compares the result) and marks each such field. The mark stays until you edit the
-value, or click **Keep as shown** after checking it.
+values the way axle would and compares the result) and marks each field whose value would read differently. The
+mark stays until you edit the value, or click **Keep as shown** after checking it. When a difference cannot be
+pinned to one field, or a very large file could not be checked completely within about a second and a half,
+the warning covers the whole file instead.
 
 ### What is checked, and what is not
 

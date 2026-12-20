@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { asBlock, raw, rawFlow } from "./raw";
-import { fromJsonText, hasRawPlaceholder, loadYaml, prune, toJsonText, toYaml } from "./yaml";
+import { fromJsonText, hasRawPlaceholder, loadYaml, prune, savingRisks, toJsonText, toYaml } from "./yaml";
 import type { JsonObject } from "./types";
 
 const sample = await Bun.file(new URL("./fixtures/axle.sample.yaml", import.meta.url)).text();
@@ -109,9 +109,10 @@ test("text that only looks like a placeholder stays literal", () => {
 test("placeholders in keys", () => {
   const doc = load('response_headers:\n  "${LEAD}": v\n  ${PLAIN}: w\n  "<<": x\n');
   // An unquoted key stays unquoted: axle trims spaces from it, but not from a quoted one. The
-  // field it stands for is unknown, so an unquoted value under it is kept exactly as written.
-  expect(doc).toEqual({ response_headers: { "${LEAD}": "v", [raw("${PLAIN}")]: raw("w"), "<<": "x" } });
-  expect(toYaml(doc)).toBe('response_headers:\n  "${LEAD}": "v"\n  ${PLAIN}: w\n  "<<": "x"\n');
+  // field a placeholder key stands for is unknown, so an unquoted value under it, quoted key or
+  // not, is kept exactly as written.
+  expect(doc).toEqual({ response_headers: { "${LEAD}": raw("v"), [raw("${PLAIN}")]: raw("w"), "<<": "x" } });
+  expect(toYaml(doc)).toBe('response_headers:\n  "${LEAD}": v\n  ${PLAIN}: w\n  "<<": "x"\n');
   const typed = load("server:\n  ${K}: 0x1F\n${K2:-name}: TRUE\n");
   // Unknown keys (and placeholder keys) come after the known fields, in their original order.
   expect(toYaml(typed)).toBe("server:\n  ${K}: 0x1F\n${K2:-name}: TRUE\n");
@@ -479,6 +480,31 @@ test("characters axle rejects anywhere in a file are reported when opening it", 
   expect(result.ok ? "opened" : result.errors[0]).toStartWith(
     "Line 1 contains the character U+0080, which axle rejects",
   );
+});
+
+test("everything under a placeholder key keeps its spelling", () => {
+  const doc = load('${SECTION}:\n  request_id_header: 0x1F\n  list:\n    - TRUE\n    - 1_000\n"X-${K}": 1.50\n');
+  expect(toYaml(doc)).toBe(
+    '${SECTION}:\n  request_id_header: 0x1F\n  list:\n    - TRUE\n    - 1_000\n"X-${K}": 1.50\n',
+  );
+});
+
+test("a key with a type tag is refused", () => {
+  const result = loadYaml("endpoints:\n  - path: /a\n    backends:\n      - fallback:\n          !!int 5: 1\n");
+  expect(result.ok ? "opened" : result.errors[0]).toContain("a key with the YAML tag tag:yaml.org,2002:int");
+});
+
+test("a typed block with a character axle rejects literally is written quoted, with an escape", () => {
+  expect(toYaml({ name: asBlock("a\u007f ${X:-d}", "-") })).toBe('name: "a\\u007f ${X:-d}"\n');
+});
+
+test("variables the time budget did not reach are reported, never assumed safe", () => {
+  const text = 'name: "${A}"\nlogging:\n  level: "${B}"\n';
+  expect(savingRisks(text, load(text))).toEqual([]);
+  expect(savingRisks(text, load(text), [], 0)).toEqual([
+    { name: "A", values: [] },
+    { name: "B", values: [] },
+  ]);
 });
 
 test("empty lists and maps are written inline", () => {

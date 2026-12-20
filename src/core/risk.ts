@@ -59,11 +59,16 @@ export function riskIssues(
   };
   visit(doc, []);
 
-  for (const name of whole) {
+  if (whole.length > 0) {
+    const shown = whole
+      .slice(0, 5)
+      .map(name => `\${${name}}`)
+      .join(", ");
+    const more = whole.length > 5 ? ` and ${whole.length - 5} more` : "";
     out.push({
       path: [],
       severity: "warning",
-      message: `Saving may change what axle loads: \${${name}} was written in a way this editor cannot keep exactly. Check where the file uses it`,
+      message: `Saving may change what axle loads: ${shown}${more} could not be checked, or are written in a way this editor cannot keep exactly. Check where the file uses ${whole.length === 1 ? "it" : "them"}`,
     });
   }
   return out;

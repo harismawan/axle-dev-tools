@@ -246,3 +246,33 @@ test("ordinary files raise no warning", async () => {
     expect(validate(loaded.doc).filter(issue => issue.severity === "error")).toEqual([]);
   }
 });
+
+// --- Fourth review ------------------------------------------------------------------------------
+
+test("placeholders in rare positions are flagged or kept exactly", () => {
+  const cases: [string, string, Record<string, string>][] = [
+    ["anchor + single-quoted, doubled quote", `name: &n 'p \${X}'\n${BASE}`, { X: "a''b" }],
+    ["tag + single-quoted, doubled quote", `name: !!str 'p \${X}'\n${BASE}`, { X: "it''s" }],
+    ["block under a placeholder key", `\${SECTION}:\n  request_id_header: 0x1F\n${BASE}`, { SECTION: "server" }],
+    ["list under a placeholder key", `\${LIST}:\n  - 0x1F\n  - TRUE\n${BASE}`, { LIST: "input_headers" }],
+    ["map under a placeholder key", be("        ${MAP}:\n          X-Build: 1_000\n"), { MAP: "extra_headers" }],
+    ["quoted placeholder key", `"\${K}": 0x1F\n${BASE}`, { K: "name" }],
+    [
+      "merge next to a placeholder key",
+      `request_headers: &d\n  X-A: a\nresponse_headers:\n  <<: *d\n  \${K}: v\n${BASE}`,
+      { K: "X-A" },
+    ],
+    ["placeholder alone on the next line", be("        fallback:\n          k:\n            ${X}\n"), { X: "-" }],
+  ];
+  const silent: string[] = [];
+  for (const [label, input, env] of cases) {
+    const loaded = loadYaml(input);
+    if (!loaded.ok) continue;
+    const before = axleLoad(dump, input, env);
+    const after = axleLoad(dump, toYaml(loaded.doc), env);
+    const same =
+      before.ok === after.ok && JSON.stringify(before.ok && before.config) === JSON.stringify(after.ok && after.config);
+    if (!same && riskIssues(loaded.doc, loaded.risks).length === 0) silent.push(label);
+  }
+  expect(silent).toEqual([]);
+});

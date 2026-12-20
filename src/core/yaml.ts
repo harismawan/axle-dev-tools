@@ -60,7 +60,7 @@ import {
 import type { View } from "./schema";
 import { accepts, branchFor, propView, rootView, view } from "./schema";
 import type { Json, JsonObject, Path } from "./types";
-import { deepEqual, formatPath, isObject } from "./types";
+import { deepEqual, formatPath, isObject, pathKey } from "./types";
 import { getIn } from "./edit";
 import type { Risk } from "./risk";
 import { kindName } from "./validate";
@@ -78,6 +78,8 @@ export type LoadResult =
        * change what axle loads for some value of the variable. Empty when saving is safe.
        */
       risks: Risk[];
+      /** Internal: where the reader found constructs the detector must treat as risky. */
+      structural?: string[];
     }
   | { ok: false; errors: string[] };
 
@@ -115,6 +117,8 @@ const UNSUPPORTED_TAGS = new Set([`${TAG}binary`, `${TAG}set`, `${TAG}omap`, `${
 
 interface ReadContext {
   doc: Document;
+  /** Places where the editor knows it cannot reproduce axle's reading for every value. */
+  structural: Set<string>;
   /** The masked text the document was parsed from. */
   text: string;
   tokens: Token[];
@@ -258,6 +262,9 @@ function readKey(node: unknown, path: Path, context: ReadContext): { key: string
   }
   const plain = resolved.type === Scalar.PLAIN && !resolved.tag;
   if (plain && resolved.value === "<<") return { key: "<<", merge: true };
+  if (resolved.tag && !TEXT_TAGS.has(resolved.tag)) {
+    throw new LoadError(`${formatPath(path)}: a key with the YAML tag ${resolved.tag} is not supported by this editor`);
+  }
   checkReserved(resolved, path, context, "a key");
   const key = unmask(resolved.value, context.tokens);
   if (plain && isNullText(literalOf(key))) throw new LoadError(`${formatPath(path)}: a key cannot be empty or null`);
@@ -271,6 +278,10 @@ function readMap(node: YAMLMap, target: View | undefined, path: Path, context: R
   context.active.add(node);
   const pairs = node.items.map(pair => ({ ...readKey(pair.key, path, context), value: pair.value as unknown }));
   const explicit = new Set(pairs.filter(pair => !pair.merge).map(pair => pair.key));
+  if (pairs.some(pair => pair.merge) && pairs.some(pair => !pair.merge && hasPlaceholder(textOf(pair.key)))) {
+    // Whether a merged key or the placeholder key wins depends on the variable's value.
+    context.structural.add(pathKey(path));
+  }
   const out: JsonObject = {};
 
   for (const pair of pairs) {
@@ -278,9 +289,9 @@ function readMap(node: YAMLMap, target: View | undefined, path: Path, context: R
       if (Object.hasOwn(out, pair.key)) {
         throw new LoadError(`${formatPath(path)}: the key ${textOf(pair.key)} appears twice`);
       }
-      // The field a placeholder key stands for is unknown, so an unquoted value under it is kept
+      // The field a placeholder key stands for is unknown, so every unquoted value under it is kept
       // exactly as written: axle types it by whatever field the key turns out to be.
-      if (isRaw(pair.key)) {
+      if (hasPlaceholder(textOf(pair.key))) {
         out[pair.key] = readUnderDynamicKey(pair.value, [...path, pair.key], context);
         continue;
       }
@@ -340,13 +351,54 @@ function hasAlias(node: unknown): boolean {
 }
 
 /** A value under a key that is itself a placeholder: unquoted scalars are kept verbatim. */
+/** A value under a key that is itself a placeholder: every unquoted scalar below is kept verbatim. */
 function readUnderDynamicKey(input: unknown, path: Path, context: ReadContext): Json {
   const node = resolveAlias(input, path, context);
   if (isScalar(node) && node.type === Scalar.PLAIN && !node.tag && typeof node.value === "string") {
     const logical = unmask(node.value, context.tokens);
     return isNullText(literalOf(logical)) ? null : raw(logical);
   }
+  if (isSeq(node) && !(node.flow && hasUnquotedPlaceholder(node, context))) {
+    return node.items.map((item, index) => readUnderDynamicKey(item, [...path, index], context));
+  }
+  if (
+    isMap(node) &&
+    !(node.flow && hasUnquotedPlaceholder(node, context)) &&
+    !node.items.some(pair => isMergeKey(pair.key))
+  ) {
+    const out: JsonObject = {};
+    for (const pair of node.items) {
+      const { key } = readKey(pair.key, path, context);
+      if (Object.hasOwn(out, key)) throw new LoadError(`${formatPath(path)}: the key ${textOf(key)} appears twice`);
+      out[key] = readUnderDynamicKey(pair.value, [...path, key], context);
+    }
+    return out;
+  }
   return read(node, undefined, path, context);
+}
+
+/** For each variable that appears in mapping keys, the blocks (by path) whose keys use it. */
+function variablesInKeys(doc: Json): Map<string, Set<string>> {
+  const found = new Map<string, Set<string>>();
+  const visit = (value: Json, path: Path) => {
+    if (Array.isArray(value)) value.forEach((item, index) => visit(item, [...path, index]));
+    else if (isObject(value)) {
+      const block = pathKey(path);
+      for (const [key, child] of Object.entries(value)) {
+        for (const span of scanLogical(textOf(key))) {
+          if (span.escape) continue;
+          (found.get(span.name) ?? found.set(span.name, new Set()).get(span.name)!).add(block);
+        }
+        visit(child, [...path, key]);
+      }
+    }
+  };
+  visit(doc, []);
+  return found;
+}
+
+function isMergeKey(node: unknown): boolean {
+  return isScalar(node) && node.type === Scalar.PLAIN && !node.tag && node.value === "<<";
 }
 
 /** Whether a flow collection holds an unquoted placeholder anywhere inside it. */
@@ -377,7 +429,9 @@ function countComments(text: string): number {
 /** Parse the text of an axle.yaml file. Never throws. */
 export function loadYaml(source: string): LoadResult {
   const result = readYaml(source, { literal: false });
-  return result.ok ? { ...result, risks: savingRisks(source, result.doc) } : result;
+  if (!result.ok) return result;
+  const { structural = [], ...rest } = result;
+  return { ...rest, risks: savingRisks(source, rest.doc, structural) };
 }
 
 /**
@@ -410,7 +464,7 @@ function readYaml(source: string, options: { literal: boolean }): LoadResult {
     });
     if (docs.length > 1) return { ok: false, errors: ["The file contains more than one YAML document"] };
     const doc = docs[0];
-    const comments = countComments(masked.text);
+    const comments = options.literal ? 0 : countComments(masked.text);
     if (!doc) return { ok: true, doc: {}, comments, expanded: 0, risks: [] };
     if (doc.errors.length > 0) {
       return { ok: false, errors: doc.errors.map(error => restore(error.message, masked.tokens)) };
@@ -419,6 +473,7 @@ function readYaml(source: string, options: { literal: boolean }): LoadResult {
 
     const context: ReadContext = {
       doc,
+      structural: new Set(),
       text: masked.text,
       tokens: masked.tokens,
       errors: [],
@@ -433,7 +488,14 @@ function readYaml(source: string, options: { literal: boolean }): LoadResult {
         errors: [`The top level of axle.yaml must be a mapping (key: value), not ${kindName(value)}`],
       };
     }
-    return { ok: true, doc: value, comments, expanded: context.expanded, risks: [] };
+    return {
+      ok: true,
+      doc: value,
+      comments,
+      expanded: context.expanded,
+      risks: [],
+      structural: [...context.structural],
+    };
   } catch (error) {
     if (error instanceof LoadError) return { ok: false, errors: [error.message] };
     const detail = error instanceof Error ? error.message : String(error);
@@ -512,6 +574,7 @@ function plain(text: string): Scalar {
 
 /** Characters axle's YAML reader rejects when they appear literally; written as escapes. */
 const UNSAFE_LITERAL = /[\u007f-\u009f\ufffe\uffff]/g;
+const UNSAFE_LITERAL_TEST = /[\u007f-\u0084\u0086-\u009f\ufffe\uffff]/;
 
 /** Mask placeholders, and route characters that must be escaped through tokens too. */
 function maskText(logical: string, tokens: Token[]): string {
@@ -558,7 +621,10 @@ function toNode(value: Json, target: View | undefined, tokens: Token[]): Node {
   if (typeof value === "string") {
     if (isBlock(value)) {
       const text = textOf(value);
-      return hasPlaceholder(text) ? plain(blockToken(text, blockChomp(value), tokens)) : quotedText(text, tokens);
+      // A block holds its text literally: characters axle rejects must be escaped, so they need
+      // quotes; and a block with no visible content cannot keep its whitespace.
+      const blockSafe = hasPlaceholder(text) && !UNSAFE_LITERAL_TEST.test(text) && text.trim() !== "";
+      return blockSafe ? plain(blockToken(text, blockChomp(value), tokens)) : quotedText(text, tokens);
     }
     if (isRawFlow(value) && isFlowSafe(textOf(value))) return plain(verbatimToken(textOf(value), tokens));
     if (!isRaw(value)) return quotedText(value, tokens);
@@ -682,12 +748,16 @@ const PROBES: (string | undefined)[] = [
   " lead",
   "trail ",
   "a b",
+  // YAML punctuation that only means something on its own or at the start of a value.
+  "-",
   "a #b",
   "k: v",
   "*star",
   "x,y",
   'say "hi"',
   "it's",
+  // A doubled quote: single-quoted YAML reads it as one quote, double-quoted YAML as two.
+  "a''b",
   "back\\slash",
   // A backslash escape that is valid inside YAML double quotes, so a value pasted unescaped is seen.
   "a\\nb",
@@ -705,6 +775,11 @@ function sortKeys(value: Json): Json {
   );
 }
 
+/** How long opening a file may spend checking placeholders before reporting the rest unchecked. */
+const TIME_BUDGET_MS = 1500;
+/** Marks a risk that cannot be pinned to one field. */
+const WHOLE_FILE = "\u0000whole-file";
+
 /** What axle would load once substituted, or `null` if axle would refuse the file. */
 interface Meaning {
   text: string;
@@ -717,17 +792,27 @@ interface Meaning {
  * axle's here. The substituted text is read as literal text: a `${...}` that a `$$` produced is
  * not a placeholder any more.
  */
-function meaning(source: string, lookup: (name: string) => string | undefined): Meaning | null {
+function meaning(
+  source: string,
+  lookup: (name: string) => string | undefined,
+  cache?: Map<string, Meaning | null>,
+): Meaning | null {
   const substituted = interpolate(source, lookup);
   if (!substituted.ok) return null;
+  const known = cache?.get(substituted.text);
+  if (known !== undefined) return known;
   const read = readYaml(substituted.text, { literal: true });
-  if (!read.ok) return null;
-  const value = sortKeys(prune(read.doc));
-  return { text: JSON.stringify(value), value };
+  let result: Meaning | null = null;
+  if (read.ok) {
+    const value = sortKeys(prune(read.doc));
+    result = { text: JSON.stringify(value), value };
+  }
+  cache?.set(substituted.text, result);
+  return result;
 }
 
 /** Paths (in the documents being compared) where `a` and `b` differ, at most `limit` of them. */
-function differences(a: Json | undefined, b: Json | undefined, path: Path = [], out: Path[] = [], limit = 20): Path[] {
+function differences(a: Json | undefined, b: Json | undefined, path: Path = [], out: Path[] = [], limit = 200): Path[] {
   if (out.length >= limit || JSON.stringify(a) === JSON.stringify(b)) return out;
   if (Array.isArray(a) && Array.isArray(b)) {
     for (let index = 0; index < Math.max(a.length, b.length); index++)
@@ -772,18 +857,26 @@ function valuesAt(doc: JsonObject, path: Path): string[] {
 /**
  * Compare the opened file with what the editor would write, with variables set to probe values
  * while the others keep distinct ordinary values. Returns the variables whose placeholder cannot
- * be written back exactly; empty when saving is safe.
+ * be written back exactly, with the values at the places that would read differently; empty when
+ * saving is safe.
  *
  * - A probe that axle would refuse in the opened file is skipped for that variable: the file does
  *   not work with that value anyway, so writing it differently cannot break a working deployment.
- * - A variable none of whose probes could be compared is reported, so the user is never told a
- *   file is safe when it was not checked.
- * - For speed, variables are probed in groups and split only when a group differs or cannot be
- *   read; values the quoting cannot hold are ruled out without reading the file at all. A group is
- *   only cleared when it was read and agreed, so a variable that makes the file fail cannot hide
- *   what another one does.
+ * - A variable none of whose probes could be compared, or one the time budget did not reach, is
+ *   reported, so the user is never told a file is safe when it was not checked.
+ * - Differences that already show with every variable at its ordinary value are subtracted, so a
+ *   variable is only charged with the places it changes itself.
+ * - For speed, variables are probed in groups, and each member of a group gets its own variant of
+ *   the probe so placeholder keys built from different variables do not collide. A group is split
+ *   only when it differs or cannot be read, and cleared only when it was read and agreed, so a
+ *   variable that makes the file fail cannot hide what another one does.
  */
-export function savingRisks(source: string, doc: JsonObject): Risk[] {
+export function savingRisks(
+  source: string,
+  doc: JsonObject,
+  structural: readonly string[] = [],
+  budgetMs: number = TIME_BUDGET_MS,
+): Risk[] {
   const names = variableNames(source);
   if (names.length === 0) return [];
   let output: string;
@@ -792,61 +885,186 @@ export function savingRisks(source: string, doc: JsonObject): Risk[] {
   } catch {
     return names.map(name => ({ name, values: [] }));
   }
+  const started = performance.now();
+  let finished = true;
+  const outOfTime = () => {
+    if (performance.now() - started > budgetMs) finished = false;
+    return !finished;
+  };
+
   // Distinct ordinary values, so two placeholder keys never collide by accident.
-  const neutral = new Map(names.map((name, index) => [name, `v${index + 1}`]));
+  const index = new Map(names.map((name, position) => [name, position + 1]));
+  const neutral = (name: string) => `v${index.get(name)}`;
   const uses = variableUses(source);
+  const keyBlocks = variablesInKeys(doc);
+  const keyVariables = new Set(keyBlocks.keys());
+  /** Groups of key variables in which no two share a block. */
+  const keyLayers = (candidates: string[]): string[][] => {
+    const layers: { names: string[]; blocks: Set<string> }[] = [];
+    for (const name of candidates) {
+      const blocks = keyBlocks.get(name) ?? new Set<string>();
+      let layer = layers.find(candidate => [...blocks].every(block => !candidate.blocks.has(block)));
+      if (!layer) {
+        layer = { names: [], blocks: new Set() };
+        layers.push(layer);
+      }
+      layer.names.push(name);
+      blocks.forEach(block => layer.blocks.add(block));
+    }
+    return layers.map(layer => layer.names);
+  };
+  // In a group of several variables, each gets the probe with its own marker, so placeholder keys
+  // built from different variables do not collide. The marker goes after the first character,
+  // which keeps what each probe is about: its first and last characters, quotes, punctuation, and
+  // line breaks. Unset and empty stay as they are, and a variable probed on its own always gets the
+  // exact probe (so `true` and `null` are still tried as such).
+  const variant = (probe: string | undefined, name: string) =>
+    probe === undefined || probe === "" ? probe : `${probe.slice(0, 1)}${index.get(name)}${probe.slice(1)}`;
+
+  interface Reading {
+    readable: boolean;
+    /** Each place where the two files differ, with what the two readings hold there. */
+    paths: Path[];
+    pairs: Map<string, string>;
+  }
+  // Groups that are split re-read the same text often; remember what each text means.
+  const cache = new Map<string, Meaning | null>();
+  const differ = (lookup: (name: string) => string | undefined): Reading => {
+    const before = meaning(source, lookup, cache);
+    if (before === null) return { readable: false, paths: [], pairs: new Map() };
+    const after = meaning(output, lookup, cache);
+    if (after === null) return { readable: true, paths: [[]], pairs: new Map([["", "refused"]]) };
+    const paths = differences(before.value, after.value);
+    const pairs = new Map(
+      paths.map(path => [
+        pathKey(path),
+        JSON.stringify([getIn(before.value, path) ?? null, getIn(after.value, path) ?? null]),
+      ]),
+    );
+    return { readable: true, paths, pairs };
+  };
+  // Places that already differ with every variable at its ordinary value. A probe is charged with
+  // such a place only if it changes what the two readings hold there; otherwise the difference
+  // belongs to some other variable (whose own probes find it).
+  const baseline = differ(neutral);
+  const own = (reading: Reading) =>
+    reading.paths.filter(path => {
+      const key = pathKey(path);
+      return !baseline.pairs.has(key) || baseline.pairs.get(key) !== reading.pairs.get(key);
+    });
 
   const risky = new Set<string>();
   const compared = new Set<string>();
-  /** For each risky variable, the stored values where the two readings differed. */
   const places = new Map<string, Set<string>>();
-  const record = (names: string[], before: Meaning, after: Meaning | null) => {
-    const paths = after === null ? [[]] : differences(before.value, after.value);
-    const found = paths.flatMap(path => valuesAt(doc, path));
-    for (const name of names) {
+  const record = (group: string[], paths: Path[]) => {
+    // A difference at the very top (the output would be refused) cannot be pinned to a field.
+    const found =
+      paths.length === 0 || paths.some(path => path.length === 0) ? [] : paths.flatMap(path => valuesAt(doc, path));
+    for (const name of group) {
       const set = places.get(name) ?? new Set<string>();
       found.forEach(value => set.add(value));
+      if (found.length === 0) set.add(WHOLE_FILE);
       places.set(name, set);
     }
   };
 
-  /** Probe `group` with `probe`; the rest keep their ordinary values. */
-  const check = (group: string[], probe: string | undefined) => {
-    if (group.length === 0) return;
+  /**
+   * Probe `group` with `probe`. Returns the places it accounted for: the differences it charged to
+   * one of its members (or to the group as a whole).
+   */
+  const check = (group: string[], probe: string | undefined): Set<string> => {
+    const explained = new Set<string>();
+    if (group.length === 0 || outOfTime()) return explained;
     const chosen = new Set(group);
-    const lookup = (name: string) => (chosen.has(name) ? probe : neutral.get(name));
-    const before = meaning(source, lookup);
-    const after = before === null ? null : meaning(output, lookup);
-    if (before !== null && after !== null && before.text === after.text) {
+    const value = (name: string) => (group.length > 1 ? variant(probe, name) : probe);
+    const result = differ(name => (chosen.has(name) ? value(name) : neutral(name)));
+    const changed = own(result);
+    if (result.readable && changed.length === 0) {
       group.forEach(name => compared.add(name));
-      return;
+      return explained;
     }
     if (group.length === 1) {
       // Unreadable with this value: axle refuses the opened file, so nothing to protect.
-      if (before === null) return;
+      if (!result.readable) return explained;
       compared.add(group[0]!);
       risky.add(group[0]!);
-      record(group, before, after);
-      return;
+      record(group, changed);
+      changed.forEach(path => explained.add(pathKey(path)));
+      return explained;
     }
-    const half = Math.ceil(group.length / 2);
-    const risksBefore = risky.size;
-    check(group.slice(0, half), probe);
-    check(group.slice(half), probe);
-    // The group differs, but no variable on its own does: they only differ together.
-    if (before !== null && risky.size === risksBefore) {
+    // Split by alternate positions rather than in two runs: variables written next to each other
+    // (two placeholder keys in one block, say) are the ones most likely to interfere, and this
+    // separates them at the first split.
+    for (const key of check(
+      group.filter((_, position) => position % 2 === 0),
+      probe,
+    ))
+      explained.add(key);
+    for (const key of check(
+      group.filter((_, position) => position % 2 === 1),
+      probe,
+    ))
+      explained.add(key);
+    if (!result.readable) return explained;
+    // Places that differ for the group but that no part of it explains: those variables differ
+    // only together. Charge them to the whole group.
+    const unexplained = changed.filter(path => !explained.has(pathKey(path)));
+    if (unexplained.length > 0) {
       group.forEach(name => risky.add(name));
-      record(group, before, after);
+      record(group, unexplained);
+      unexplained.forEach(path => explained.add(pathKey(path)));
     }
+    return explained;
   };
 
+  // Every probe is tried for every variable, so all the places a variable changes are collected,
+  // not just the first. A variable already found risky is probed on its own: in a group it would
+  // make every later group differ and force the group to be split again.
   for (const probe of PROBES) {
+    const candidates = names.filter(name => !substitutionRefused(uses.get(name) ?? [], probe));
+    if (probe === undefined || probe === "") {
+      // Unset or empty variables in keys of the same block make those keys equal, which would make
+      // the whole group unreadable. Probe them in layers that take at most one variable per block.
+      for (const layer of keyLayers(candidates.filter(name => keyVariables.has(name)))) check(layer, probe);
+      check(
+        candidates.filter(name => !keyVariables.has(name)),
+        probe,
+      );
+      continue;
+    }
     check(
-      names.filter(name => !risky.has(name) && !substitutionRefused(uses.get(name) ?? [], probe)),
+      candidates.filter(name => !risky.has(name)),
       probe,
     );
+    for (const name of candidates) if (risky.has(name)) check([name], probe);
   }
   for (const name of names) if (!compared.has(name)) risky.add(name);
-  // A variable that was never compared has no place; its warning covers the whole file.
-  return names.filter(name => risky.has(name)).map(name => ({ name, values: [...(places.get(name) ?? [])] }));
+  // Out of time: a variable that passed the probes tried so far may still fail a later one.
+  if (!finished) {
+    for (const name of names) {
+      if (risky.has(name)) continue;
+      risky.add(name);
+      places.set(name, new Set([WHOLE_FILE]));
+    }
+  }
+
+  // Constructs the reader knows it cannot reproduce for every value.
+  for (const key of structural) {
+    for (const name of names) {
+      risky.add(name);
+      (places.get(name) ?? places.set(name, new Set()).get(name)!).add(WHOLE_FILE);
+    }
+    void key;
+  }
+  // A difference with every variable at its ordinary value: some placeholder misbehaves even for
+  // ordinary values, and the probes did not single it out.
+  if (risky.size === 0 && (!baseline.readable || baseline.paths.length > 0)) names.forEach(name => risky.add(name));
+  // A variable with no place (never compared, or a difference that cannot be pinned to a field)
+  // gets a warning for the whole file.
+  return names
+    .filter(name => risky.has(name))
+    .map(name => {
+      const found = places.get(name) ?? new Set<string>();
+      return { name, values: found.has(WHOLE_FILE) ? [] : [...found] };
+    });
 }

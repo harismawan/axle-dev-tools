@@ -70,12 +70,34 @@ test("a risk that cannot be pinned to a value is reported for the whole file", (
   const { doc, risks } = open(`name: x\n\${EXTRA}\n${BASE}`.replace("name: x\n${EXTRA}\n", 'name: "x"\n'));
   expect(warnings(doc, risks)).toEqual([]);
   expect(warnings({}, [{ name: "Y", values: [] }])).toEqual([
-    "warning (root): Saving may change what axle loads: ${Y} was written in a way this editor cannot keep exactly. Check where the file uses it",
+    "warning (root): Saving may change what axle loads: ${Y} could not be checked, or are written in a way this editor cannot keep exactly. Check where the file uses it",
   ]);
-  expect(
-    warnings({}, [
-      { name: "Y", values: [] },
-      { name: "Z", values: [] },
-    ]),
-  ).toHaveLength(2);
+  // Many such variables make one warning, not one each.
+  const many = Array.from({ length: 8 }, (_, index) => ({ name: `V${index}`, values: [] }));
+  expect(warnings({}, many)).toHaveLength(1);
+  expect(warnings({}, many)[0]).toContain("${V0}, ${V1}, ${V2}, ${V3}, ${V4} and 3 more");
+});
+
+test("every place a variable changes is marked, not just the first one found", () => {
+  const { doc, risks } = open(`name: "a\n  \${ENV}\n  c"\n${BASE}        group: &g "p \${ENV}"\n`);
+  expect(warnings(doc, risks).map(line => line.split(":")[0])).toEqual([
+    "warning name",
+    "warning endpoints[0].backends[0].group",
+  ]);
+});
+
+test("a difference caused by one variable is not charged to the others", () => {
+  const { risks } = open(`name: "\${D:-a\\x7Db}"\nauth:\n  jwt:\n    secret: "\${JWT_SECRET}"\n${BASE}`);
+  expect(risks.map(risk => risk.name)).toEqual(["D"]);
+});
+
+test("a single-quoted placeholder behind an anchor is caught by the doubled-quote probe", () => {
+  const { risks } = open(`name: &n 'p \${X}'\n${BASE}`);
+  expect(risks.map(risk => risk.name)).toEqual(["X"]);
+});
+
+test("a merge key next to a placeholder key is a whole-file risk", () => {
+  const { doc, risks } = open(`request_headers: &d\n  X-A: a\nresponse_headers:\n  <<: *d\n  \${K}: v\n${BASE}`);
+  expect(risks).toEqual([{ name: "K", values: [] }]);
+  expect(warnings(doc, risks)).toHaveLength(1);
 });
