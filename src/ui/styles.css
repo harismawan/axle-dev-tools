@@ -801,3 +801,12 @@ input.bad {
     border-top: 1px solid var(--border);
   }
 }
+
+.row.top {
+  align-items: flex-start;
+}
+
+.notice > span {
+  flex: 1;
+  min-width: 0;
+}

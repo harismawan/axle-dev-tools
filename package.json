@@ -10,11 +10,12 @@
   },
   "scripts": {
     "dev": "bun --hot ./index.html",
-    "build": "bun build ./index.html --outdir dist --minify",
+    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify",
     "preview": "bun ./dist/index.html",
     "test": "bun test src",
     "e2e": "bun run build && bun e2e/smoke.ts",
-    "sync-schema": "bun scripts/sync-schema.ts"
+    "sync-schema": "bun scripts/sync-schema.ts",
+    "test:axle": "bun test axle-check"
   },
   "dependencies": {
     "react": "19",

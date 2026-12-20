@@ -1,5 +1,8 @@
 import { useEffect, useId, useState } from "react";
 import { formatBytes, isByteField, parseByteInput } from "../core/bytes";
+import { blockInput, booleanInput, numberInput, textInput } from "../core/input";
+import { hasPlaceholder } from "../core/placeholder";
+import { blockChomp, isBlock, isRaw, isRawFlow, textOf } from "../core/raw";
 import type { View } from "../core/schema";
 import type { Json } from "../core/types";
 import { useEditor } from "./context";
@@ -15,17 +18,14 @@ export interface ScalarProps {
   ariaLabel?: string;
 }
 
-const NUMBER = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/;
-
-/** Text typed into a number field, as the value to store. Non-numbers stay text so they can be flagged. */
-export function parseNumberInput(text: string): Json | undefined {
-  const trimmed = text.trim();
-  if (trimmed === "") return undefined;
-  return NUMBER.test(trimmed) && Number.isFinite(Number(trimmed)) ? Number(trimmed) : text;
-}
-
 function hasValue(value: Json | undefined): value is Exclude<Json, null> {
   return value !== undefined && value !== null;
+}
+
+/** What to show for a stored value: the text without the editor's "unquoted" marker. */
+function shownText(value: Json | undefined): string {
+  if (typeof value === "string") return textOf(value);
+  return hasValue(value) ? String(value) : "";
 }
 
 function placeholderFor(target: View, value: Json | undefined): string {
@@ -41,6 +41,8 @@ function EnvButton({ active, onClick }: { active: boolean; onClick(): void }) {
     <button
       type="button"
       className={active ? "mini active" : "mini"}
+      aria-pressed={active}
+      aria-label="Use an environment variable"
       title={active ? "Back to the list of choices" : "Use an environment variable, e.g. ${NAME}"}
       onClick={onClick}
     >
@@ -51,24 +53,52 @@ function EnvButton({ active, onClick }: { active: boolean; onClick(): void }) {
 
 function StringControl({ target, value, required, onChange, ariaLabel }: ScalarProps) {
   const listId = useId();
-  const text = typeof value === "string" ? value : "";
-  const commit = (next: string) => onChange(next === "" && !required ? undefined : next);
+  const text = shownText(value);
+  const unquoted = isRaw(value);
+  // Clearing a field normally removes it. Where the default is some non-empty text, an empty
+  // value means something else (for example "no index file"), so it is kept; Reset restores the default.
+  const emptyIsDistinct =
+    typeof target.default === "string" && target.default !== "" && target.format !== "axle-duration";
+  const block = typeof value === "string" && isBlock(value) ? blockChomp(value) : null;
+  const commit = (typed: string, asUnquoted = unquoted) => {
+    const next = block !== null ? blockInput(typed, block) : textInput(typed, asUnquoted);
+    onChange(textOf(next) === "" && !required && !emptyIsDistinct ? undefined : next);
+  };
   const suggestions = target.examples.filter(example => typeof example === "string");
+  // Only offered where it matters: with a placeholder, quoting changes what an unset variable means.
+  const quoteToggle = block === null && !isRawFlow(value) && (unquoted || hasPlaceholder(text)) && (
+    <button
+      type="button"
+      className={unquoted ? "mini active" : "mini"}
+      aria-pressed={unquoted}
+      title={
+        unquoted
+          ? "Written without quotes: if the variable is unset, axle sees no value at all. Click to write it as quoted text."
+          : "Written as quoted text: if the variable is unset, axle sees empty text. Click to write it without quotes."
+      }
+      onClick={() => commit(text, !unquoted)}
+    >
+      unquoted
+    </button>
+  );
 
-  if (target.format === "multiline" || text.includes("\n")) {
+  if (target.format === "multiline" || text.includes("\n") || block !== null) {
     return (
-      <textarea
-        aria-label={ariaLabel}
-        value={text}
-        rows={Math.min(12, Math.max(3, text.split("\n").length + 1))}
-        placeholder={placeholderFor(target, value)}
-        spellCheck={false}
-        onChange={event => commit(event.target.value)}
-      />
+      <div className="row top">
+        <textarea
+          aria-label={ariaLabel}
+          value={text}
+          rows={Math.min(12, Math.max(3, text.split("\n").length + 1))}
+          placeholder={placeholderFor(target, value)}
+          spellCheck={false}
+          onChange={event => commit(event.target.value)}
+        />
+        {quoteToggle}
+      </div>
     );
   }
   return (
-    <>
+    <div className="row">
       <input
         type="text"
         aria-label={ariaLabel}
@@ -86,7 +116,8 @@ function StringControl({ target, value, required, onChange, ariaLabel }: ScalarP
           ))}
         </datalist>
       )}
-    </>
+      {quoteToggle}
+    </div>
   );
 }
 
@@ -96,8 +127,8 @@ function NumberControl({ target, name, value, onChange, ariaLabel }: ScalarProps
   const [draft, setDraft] = useState<string | null>(null);
   useEffect(() => setDraft(null), [epoch]);
 
+  const whole = target.kind === "integer";
   const bytes = isByteField(name);
-  const shown = draft ?? (hasValue(value) ? String(value) : "");
   const effective = typeof value === "number" ? value : typeof target.default === "number" ? target.default : null;
 
   return (
@@ -106,13 +137,13 @@ function NumberControl({ target, name, value, onChange, ariaLabel }: ScalarProps
         type="text"
         inputMode="decimal"
         aria-label={ariaLabel}
-        value={shown}
+        value={draft ?? shownText(value)}
         placeholder={placeholderFor(target, value)}
         spellCheck={false}
         autoComplete="off"
         onChange={event => {
           setDraft(event.target.value);
-          onChange(parseNumberInput(event.target.value));
+          onChange(numberInput(event.target.value, whole));
         }}
         onBlur={() => {
           const shorthand = bytes && draft !== null ? parseByteInput(draft) : null;
@@ -133,9 +164,10 @@ function EnumControl(props: ScalarProps) {
   const [manual, setManual] = useState(false);
 
   if (offList || manual) {
+    const free = { ...props, target: { ...target, enum: undefined, examples: [] } };
     return (
       <div className="row">
-        <StringControl {...props} target={{ ...target, examples: [] }} />
+        {target.kind === "string" ? <StringControl {...free} /> : <NumberControl {...free} />}
         <EnvButton
           active
           onClick={() => {
@@ -178,7 +210,15 @@ function BooleanControl(props: ScalarProps) {
   if (typeof value === "string" || manual) {
     return (
       <div className="row">
-        <StringControl {...props} />
+        <input
+          type="text"
+          aria-label={ariaLabel}
+          value={shownText(value)}
+          placeholder="${NAME:-true}"
+          spellCheck={false}
+          autoComplete="off"
+          onChange={event => onChange(booleanInput(event.target.value))}
+        />
         <EnvButton
           active
           onClick={() => {

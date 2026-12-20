@@ -1,3 +1,5 @@
+import { textOf } from "./raw";
+
 /** A value that can live in an axle.yaml document. */
 export type Json = null | boolean | number | string | Json[] | JsonObject;
 export interface JsonObject {
@@ -57,7 +59,7 @@ export function formatPath(path: Path): string {
   let out = "";
   for (const segment of path) {
     if (typeof segment === "number") out += `[${segment}]`;
-    else out += out ? `.${segment}` : segment;
+    else out += out ? `.${textOf(segment)}` : textOf(segment);
   }
   return out || "(root)";
 }

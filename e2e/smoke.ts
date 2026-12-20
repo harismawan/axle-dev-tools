@@ -1,12 +1,13 @@
 // End-to-end smoke test: drives the built app in headless Chrome through the real flow
-// (open a file, edit, see problems, undo, add an endpoint) and checks the YAML it produces.
+// (open a file, edit, see problems, undo, add an endpoint, download) and checks the file it
+// produces.
 //
 //   bun run e2e
 //   AXLE_BIN=../axle/target/debug/axle bun run e2e   # also runs `axle check` on the result
 //
 // Needs Chrome, Chromium, Edge, or Brave installed (Bun.WebView drives it).
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadYaml } from "../src/core/yaml";
@@ -50,6 +51,15 @@ const js = (value: unknown) => JSON.stringify(value);
 async function settle() {
   await view.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
 }
+/** Wait until `condition` (a JavaScript expression evaluated in the page) is true. */
+async function waitFor(condition: string, what: string) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (await view.evaluate(`Boolean(${condition})`)) return;
+    await settle();
+  }
+  check(false, `timed out waiting for ${what}`);
+}
 async function text(selector: string): Promise<string> {
   return String((await view.evaluate(`document.querySelector(${js(selector)})?.textContent ?? ""`)) ?? "");
 }
@@ -90,16 +100,54 @@ async function uploadFile(name: string, contents: string) {
   };
   check(nodeId, "file input not found");
   await view.cdp("DOM.setFileInputFiles", { nodeId, files: [path] });
-  await settle();
+  // The file is read asynchronously: wait for the page to show it or to explain why not.
+  await waitFor(
+    `[...document.querySelectorAll('.file, .notice.error')].some(element => element.textContent.includes(${js(name)}))`,
+    `${name} to be opened or refused`,
+  );
   await settle();
 }
+/** Open or close a list item (an endpoint, a backend) or a field group by clicking its header. */
+async function toggle(selector: string) {
+  const found = await view.evaluate(`(() => {
+    const button = document.querySelector(${js(selector)});
+    if (!button) return false;
+    button.scrollIntoView({ block: "center" });
+    button.click();
+    return true;
+  })()`);
+  check(found, `nothing to toggle at ${selector}`);
+  await settle();
+}
+async function clickGroup(title: string, within: Path | null) {
+  const found = await view.evaluate(`(() => {
+    const scope = document.querySelector(${js(within ? field(within) : "main")});
+    const head = scope && [...scope.querySelectorAll(".group-head")].find(h => h.querySelector(".group-title").textContent === ${js(title)});
+    if (!head) return false;
+    head.scrollIntoView({ block: "center" });
+    if (head.getAttribute("aria-expanded") !== "true") head.click();
+    return true;
+  })()`);
+  check(found, `no group "${title}" in ${within ? within.join(".") : "the section"}`);
+  await settle();
+}
+const itemHeader = (path: Path) => field(path, "> .item-head .item-toggle");
 const yaml = () => text(".yaml");
 async function shot(name: string) {
   if (shots) await Bun.write(join(shots, `${name}.png`), await view.screenshot());
 }
 
+const downloads = join(work, "downloads");
+await mkdir(downloads);
+
 try {
   await view.navigate(server.url.href);
+  // Keep downloads out of the user's own Downloads folder.
+  await view.cdp("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+  // Record "discard your changes?" prompts and answer them, since nobody is there to click.
+  await view.evaluate(
+    "(() => { window.__confirms = []; window.__answer = true; window.confirm = message => { window.__confirms.push(message); return window.__answer; }; })()",
+  );
 
   step = "welcome";
   check((await text("h1")) === "Axle config editor", "welcome screen is shown");
@@ -222,16 +270,59 @@ try {
   await clickButton("Undo", ".topbar");
   check((await yaml()) === added, "undo removes the header again");
 
+  step = "a header left in the new row is not lost";
+  await fill(field(["response_headers"], ".draft input:first-child"), "X-Left");
+  await fill(field(["response_headers"], ".draft input:nth-child(2)"), "behind");
+  // Move on without pressing Add: clicking another field takes the focus away.
+  await view.click(field(["remove_response_headers"], ".draft input"), { timeout: 5000 });
+  await settle();
+  check((await yaml()).includes('response_headers:\n  X-Left: "behind"\n'), "leaving the row adds the header");
+  await clickButton("Undo", ".topbar");
+  check((await yaml()) === added, "and it is one undo step");
+
+  step = "placeholder quoting";
+  await clickButton("General", ".sidebar");
+  await fill(field(["name"], "input"), "${GATEWAY_NAME}");
+  check((await yaml()).startsWith('name: "${GATEWAY_NAME}"\n'), "a placeholder typed into a text field is quoted text");
+  // Quick edits to one field undo together; pause so the switch is its own step.
+  await Bun.sleep(1100);
+  await clickButton("unquoted", field(["name"]));
+  check((await yaml()).startsWith("name: ${GATEWAY_NAME}\n"), "the unquoted switch writes it without quotes");
+  check((await count(".tabs .badge.error")) === 0, "either form is valid");
+  await clickButton("Undo", ".topbar");
+  await clickButton("Undo", ".topbar");
+  check((await yaml()) === added, "undo restores the name");
+
+  step = "placeholder that cannot be written unquoted";
+  await clickButton("Server", ".sidebar");
+  await fill(field(["server", "max_connections"], "input"), "${M} x: y");
+  check(
+    (await text(field(["server", "max_connections"], ".problems"))).includes("Cannot be written without quotes"),
+    "is reported, not silently quoted",
+  );
+  await clickButton("Undo", ".topbar");
+  check((await yaml()) === added, "undo restores the number field");
+
   step = "download";
   check((await count(".dot")) === 1, "there are changes to download");
   await clickButton("Download YAML", ".topbar");
   check((await count(".dot")) === 0, "downloading clears the unsaved marker");
+  let downloaded: string[] = [];
+  for (let attempt = 0; attempt < 100 && downloaded.length === 0; attempt++) {
+    await Bun.sleep(50);
+    downloaded = (await readdir(downloads)).filter(name => !name.endsWith(".crdownload"));
+  }
+  check(
+    downloaded.length === 1 && downloaded[0] === "axle.yaml",
+    `one file named axle.yaml is downloaded, got ${js(downloaded)}`,
+  );
+  const saved = await Bun.file(join(downloads, "axle.yaml")).text();
+  check(saved === added, "the downloaded file is exactly the YAML that was previewed");
 
   step = "result";
-  const result = loadYaml(added);
-  check(result.ok, "the produced YAML loads again");
-  const outFile = join(work, "edited.yaml");
-  await Bun.write(outFile, added);
+  const result = loadYaml(saved);
+  check(result.ok, "the downloaded file opens again");
+  const outFile = join(downloads, "axle.yaml");
 
   if (process.env.AXLE_BIN) {
     step = "axle check";
@@ -241,10 +332,113 @@ try {
     const output = `${run.stdout.toString()}${run.stderr.toString()}`.trim();
     check(run.exitCode === 0, `axle rejected the produced file: ${output}`);
     check(output.includes("5 endpoints"), `axle sees all five endpoints: ${output}`);
-    console.log(`axle check: ${output.replace(outFile, "edited.yaml")}`);
+    console.log(`axle check: ${output.replace(outFile, "axle.yaml")}`);
   } else {
     console.log("axle check: skipped (set AXLE_BIN to run it)");
   }
+
+  step = "anchors and merge keys";
+  await uploadFile(
+    "merge.yaml",
+    'endpoints:\n  - &base\n    path: /a\n    timeout: 9s\n    backends:\n      - hosts: ["http://a:1"]\n  - <<: *base\n    path: /b\n',
+  );
+  check((await text(".notice")).includes("anchors or merge keys"), "says that anchors are written out in full");
+  check((await count(".tabs .badge")) === 0, "a merge key is not reported as an unknown field");
+  check(
+    (await yaml()).includes('  - path: "/b"\n    timeout: "9s"\n    backends:\n      - hosts: ["http://a:1"]\n'),
+    "the merged endpoint shows the fields it inherits",
+  );
+  check((await count(".dot")) === 0, "opening another file starts clean");
+
+  step = "a file that refers to itself";
+  await uploadFile("cycle.yaml", "response_headers: &x\n  a: *x\n");
+  check(Number(await view.evaluate("window.__confirms.length")) === 0, "no prompt when there is nothing to lose");
+  check(
+    (await text(".notice.error")).includes("an alias refers to the block it is inside"),
+    "is refused with a message",
+  );
+  check((await text(".file")).startsWith("merge.yaml"), "the file that was open stays open");
+  await clickButton("Dismiss", ".notice.error");
+
+  step = "list items keep their place after undo";
+  await uploadFile(
+    "three.yaml",
+    ["/a", "/b", "/c"]
+      .map(path => `  - path: ${path}\n    backends:\n      - hosts: ["http://h:1"]\n`)
+      .join("")
+      .replace(/^/, "endpoints:\n"),
+  );
+  await clickButton("Endpoints", ".sidebar");
+  const openItems = () =>
+    view.evaluate(
+      `[...document.querySelectorAll(${js(field(["endpoints"], "> .items > .item"))})].filter(item => item.querySelector(":scope > .item-body")).map(item => item.querySelector(".item-summary").textContent)`,
+    );
+  await toggle(itemHeader(["endpoints", 2]));
+  check(js(await openItems()) === js(["GET /c"]), "the third endpoint is open");
+  await clickButton("×", field(["endpoints", 0], ".item-head"));
+  check(js(await openItems()) === js(["GET /c"]), "it stays open when the first one is removed");
+  await clickButton("Undo", ".topbar");
+  check(js(await openItems()) === js(["GET /c"]), "and is still the open one after undo");
+
+  step = "empty text that means something";
+  await toggle(itemHeader(["endpoints", 0]));
+  await clickGroup("Respond without a backend", ["endpoints", 0]);
+  await view.click(field(["endpoints", 0, "static_files"], ".block-head .switch input"), { timeout: 5000 });
+  await settle();
+  await fill(field(["endpoints", 0, "static_files", "root"], "input"), "/var/www");
+  await fill(field(["endpoints", 0, "static_files", "index"], "input"), "x");
+  await view.press("Backspace");
+  await settle();
+  check(
+    (await yaml()).includes('      root: "/var/www"\n      index: ""\n'),
+    "clearing `index` writes an empty value (no index file)",
+  );
+  await clickButton("Reset", field(["endpoints", 0, "static_files", "index"]));
+  check(!(await yaml()).includes("index:"), "Reset goes back to the default");
+
+  step = "free-form JSON";
+  await clickGroup("JSON response shaping", ["endpoints", 0, "backends", 0]);
+  const fallback = field(["endpoints", 0, "backends", 0, "fallback"], "textarea");
+  await fill(fallback, '{"ratio": 1.0, "id": 12345678901234567890}');
+  check(
+    (await yaml()).includes("fallback:\n          ratio: 1.0\n          id: 12345678901234567890\n"),
+    "numbers are written exactly as typed",
+  );
+  await fill(fallback, '{"ratio": ');
+  check(
+    (await text(field(["endpoints", 0, "backends", 0, "fallback"], ".problems"))).includes("Not valid JSON"),
+    "invalid JSON is flagged",
+  );
+  check((await yaml()).includes("ratio: 1.0"), "and the last valid value stays in the file");
+
+  step = "a field that can be switched off with null";
+  await clickButton("Server", ".sidebar");
+  await clickGroup("Upstream connections", null);
+  await clickButton("Set to none", field(["server", "upstream_tcp_keepalive"]));
+  check(
+    (await yaml()).includes("server:\n  upstream_tcp_keepalive: null\n"),
+    "writes null, which differs from the 60s default",
+  );
+  check((await count(".tabs .badge.error")) === 0, "null is valid there");
+  await clickButton("Reset", field(["server", "upstream_tcp_keepalive"]));
+  check(!(await yaml()).includes("upstream_tcp_keepalive"), "Reset removes it again");
+
+  step = "unsaved changes are not discarded without asking";
+  check((await count(".dot")) === 1, "there are unsaved changes");
+  await view.evaluate("window.__answer = false");
+  const { root: doc } = (await view.cdp("DOM.getDocument")) as { root: { nodeId: number } };
+  const { nodeId: picker } = (await view.cdp("DOM.querySelector", {
+    nodeId: doc.nodeId,
+    selector: "input[type=file]",
+  })) as {
+    nodeId: number;
+  };
+  await Bun.write(join(work, "other.yaml"), "name: other\n");
+  await view.cdp("DOM.setFileInputFiles", { nodeId: picker, files: [join(work, "other.yaml")] });
+  await waitFor("window.__confirms.length === 1", "the discard prompt");
+  await settle();
+  check((await text(".file")).startsWith("three.yaml"), "answering no keeps the current file");
+  check((await yaml()).includes("ratio: 1.0"), "and its changes");
 
   step = "page errors";
   check(pageErrors.length === 0, `the page logged errors:\n${pageErrors.join("\n")}`);

@@ -1,11 +1,14 @@
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import { insertItem, moveItem, removeItem } from "../core/edit";
+import { numberInput, textInput } from "../core/input";
 import { groupsFor } from "../core/layout";
+import { isRaw, isRawFlow, raw, rawFlow, stripReserved, textOf } from "../core/raw";
 import type { View } from "../core/schema";
 import { accepts, blank, jsonKind, propView, summarize, view } from "../core/schema";
 import type { Json, JsonObject, Path } from "../core/types";
 import { isObject, pathKey } from "../core/types";
+import { fromJsonText, hasRawPlaceholder, toJsonText } from "../core/yaml";
 import { countUnder, issuesAt, startsWith, useEditor, useOpen } from "./context";
 import { ScalarControl } from "./scalars";
 import { Rich } from "./text";
@@ -20,6 +23,11 @@ function isScalar(target: View): boolean {
 function fits(target: View, value: Json): boolean {
   if (isScalar(target) && typeof value === "string") return true;
   return accepts(target, jsonKind(value));
+}
+
+/** A value as JSON for display, without the editor's internal "unquoted" marker. */
+export function showJson(value: Json, indent?: number): string {
+  return JSON.stringify(value, (_key, item: unknown) => (typeof item === "string" ? textOf(item) : item), indent);
 }
 
 function Problems({ path }: { path: Path }) {
@@ -81,6 +89,39 @@ export function Field(props: FieldProps) {
   const { name, target, path, value } = props;
   const editor = useEditor();
 
+  // `tls: ${TLS_BLOCK}`: axle substitutes the text and then reads it as YAML, so one unquoted
+  // placeholder can stand in for a whole block or list.
+  if (typeof value === "string" && isRaw(value) && (!isScalar(target) || isRawFlow(value))) {
+    return (
+      <div className={invalidClass("field wide", path, editor)} data-path={pathKey(path)}>
+        <div className="field-head">
+          <span className="field-name">{name}</span>
+          <span className="tag">{isRawFlow(value) ? "kept as written" : "from a variable"}</span>
+          <button type="button" className="mini" onClick={() => editor.set(path, undefined)}>
+            Reset
+          </button>
+        </div>
+        <input
+          type="text"
+          aria-label={name}
+          value={textOf(value)}
+          spellCheck={false}
+          autoComplete="off"
+          onChange={event => {
+            const text = stripReserved(event.target.value);
+            editor.set(path, text === "" ? undefined : isRawFlow(value) ? rawFlow(text) : raw(text));
+          }}
+        />
+        <p className="desc">
+          {isRawFlow(value)
+            ? "This list contains a placeholder, so axle decides its items only when it substitutes the variables. It is kept exactly as written. Reset it to edit the items here instead."
+            : "The whole value comes from this placeholder, written without quotes. Reset it to edit the fields here instead."}
+        </p>
+        <Problems path={path} />
+      </div>
+    );
+  }
+
   if (value !== undefined && value !== null && !fits(target, value)) {
     return (
       <div className="field wide invalid" data-path={pathKey(path)}>
@@ -90,7 +131,7 @@ export function Field(props: FieldProps) {
             Remove
           </button>
         </div>
-        <pre className="raw">{JSON.stringify(value, null, 2)}</pre>
+        <pre className="raw">{showJson(value, 2)}</pre>
         <Problems path={path} />
       </div>
     );
@@ -121,6 +162,11 @@ export function Field(props: FieldProps) {
   }
 }
 
+/** A field whose default is a real value, so "none" (null) is a distinct choice. */
+function hasOwnDefault(target: View): boolean {
+  return target.hasDefault && target.default !== null && target.default !== undefined;
+}
+
 function ScalarField({ name, target, path, value, required }: FieldProps) {
   const editor = useEditor();
   return (
@@ -136,6 +182,16 @@ function ScalarField({ name, target, path, value, required }: FieldProps) {
             onClick={() => editor.set(path, undefined)}
           >
             Reset
+          </button>
+        )}
+        {target.nullable && hasOwnDefault(target) && value !== null && (
+          <button
+            type="button"
+            className="mini"
+            title={`Write ${name}: null, which is different from the default (${String(target.default)})`}
+            onClick={() => editor.set(path, null)}
+          >
+            Set to none
           </button>
         )}
       </div>
@@ -290,7 +346,7 @@ export function StructFields({ target, path, value }: { target: View; path: Path
               Remove
             </button>
           </div>
-          <pre className="raw">{JSON.stringify(value[key], null, 2)}</pre>
+          <pre className="raw">{showJson(value[key]!, 2)}</pre>
           <Problems path={[...path, key]} />
         </div>
       ))}
@@ -298,13 +354,42 @@ export function StructFields({ target, path, value }: { target: View; path: Path
   );
 }
 
-/** Stable React keys for list items, so open/closed state follows an item when it moves. */
-function useItemIds(length: number) {
-  const ref = useRef({ ids: [] as number[], next: 0 });
+/**
+ * Stable React keys for list items, so a card's open/closed state stays with its item when
+ * items are removed, moved, or brought back by undo. Objects are recognized by identity (edits
+ * are immutable, so an untouched item is the same object); an item edited in place keeps the key
+ * of its position. Plain values are keyed by position.
+ */
+function useItemIds(items: readonly Json[]): number[] {
+  const ref = useRef({
+    items: [] as readonly Json[],
+    ids: [] as number[],
+    seen: new WeakMap<object, number>(),
+    next: 0,
+  });
   const state = ref.current;
-  while (state.ids.length < length) state.ids.push(state.next++);
-  state.ids.length = length;
-  return state;
+  if (state.items === items) return state.ids;
+
+  const used = new Set<number>();
+  const claimed = new Set<number>();
+  for (const item of items) {
+    const known = isObject(item) || Array.isArray(item) ? state.seen.get(item) : undefined;
+    if (known !== undefined) claimed.add(known);
+  }
+  const ids = items.map((item, index) => {
+    const isReference = isObject(item) || Array.isArray(item);
+    let id = isReference ? state.seen.get(item) : undefined;
+    if (id === undefined || used.has(id)) {
+      const positional = state.ids[index];
+      id = positional !== undefined && !used.has(positional) && !claimed.has(positional) ? positional : state.next++;
+    }
+    used.add(id);
+    if (isReference) state.seen.set(item, id);
+    return id;
+  });
+  state.items = items;
+  state.ids = ids;
+  return ids;
 }
 
 function ItemButtons({
@@ -322,13 +407,21 @@ function ItemButtons({
 }) {
   return (
     <span className="item-buttons">
-      <button type="button" className="mini" title="Move up" disabled={index === 0} onClick={() => onMove(index - 1)}>
+      <button
+        type="button"
+        className="mini"
+        title="Move up"
+        aria-label="Move up"
+        disabled={index === 0}
+        onClick={() => onMove(index - 1)}
+      >
         ↑
       </button>
       <button
         type="button"
         className="mini"
         title="Move down"
+        aria-label="Move down"
         disabled={index === count - 1}
         onClick={() => onMove(index + 1)}
       >
@@ -339,7 +432,7 @@ function ItemButtons({
           Copy
         </button>
       )}
-      <button type="button" className="mini danger" title="Remove" onClick={onRemove}>
+      <button type="button" className="mini danger" title="Remove" aria-label="Remove" onClick={onRemove}>
         ×
       </button>
     </span>
@@ -384,7 +477,7 @@ function ItemCard({
           {isObject(value) && itemView.kind === "struct" ? (
             <StructFields target={itemView} path={path} value={value} />
           ) : (
-            <pre className="raw">{JSON.stringify(value, null, 2)}</pre>
+            <pre className="raw">{showJson(value, 2)}</pre>
           )}
         </div>
       )}
@@ -445,6 +538,8 @@ function UnionControl({ target, path, value }: { target: View; path: Path; value
   );
 }
 
+const EMPTY_LIST: readonly Json[] = [];
+
 function singular(name: string): string {
   if (name === "match_query_params") return "Match";
   const word = name.replace(/^match_/, "").replace(/s$/, "");
@@ -455,8 +550,8 @@ function ListField({ name, target, path, value, required }: FieldProps) {
   const editor = useEditor();
   const itemView = view(target.items ?? {});
   const optional = target.nullable && !required;
-  const items = Array.isArray(value) ? value : [];
-  const ids = useItemIds(items.length);
+  const items = Array.isArray(value) ? value : EMPTY_LIST;
+  const ids = useItemIds(items);
   const preset = Array.isArray(target.default) && target.default.length > 0 ? target.default : null;
   const usingPreset = value === undefined && preset !== null;
   const compact = itemView.kind !== "struct";
@@ -466,21 +561,12 @@ function ListField({ name, target, path, value, required }: FieldProps) {
 
   /** Whether an emptied list can simply be left out of the file. */
   const omitWhenEmpty = !optional && !required && preset === null;
-  const write = (next: Json[]) => editor.set(path, next.length === 0 && omitWhenEmpty ? undefined : next);
-
   const remove = (index: number) => {
-    ids.ids.splice(index, 1);
-    if (items.length === 1) write([]);
+    if (items.length === 1) editor.replace(path, omitWhenEmpty ? undefined : []);
     else editor.apply(doc => removeItem(doc, path, index));
   };
-  const move = (from: number, to: number) => {
-    ids.ids.splice(to, 0, ...ids.ids.splice(from, 1));
-    editor.apply(doc => moveItem(doc, path, from, to));
-  };
-  const add = (item: Json, at = items.length) => {
-    ids.ids.splice(at, 0, ids.next++);
-    editor.apply(doc => insertItem(doc, path, at, item));
-  };
+  const move = (from: number, to: number) => editor.apply(doc => moveItem(doc, path, from, to));
+  const add = (item: Json, at = items.length) => editor.apply(doc => insertItem(doc, path, at, item));
 
   // Typing into the "add" row turns it into a real row; keep the caret there.
   const rowsRef = useRef<HTMLDivElement>(null);
@@ -522,7 +608,7 @@ function ListField({ name, target, path, value, required }: FieldProps) {
       <Problems path={path} />
       {usingPreset && (
         <div className="preset">
-          <span className="preset-values">Default: {preset.map(item => String(item)).join(", ")}</span>
+          <span className="preset-values">Default: {preset.map(item => showJson(item)).join(", ")}</span>
           <button type="button" className="mini" onClick={() => editor.set(path, [...preset])}>
             Customize
           </button>
@@ -539,13 +625,13 @@ function ListField({ name, target, path, value, required }: FieldProps) {
                 count={items.length}
                 onMove={to => move(index, to)}
                 onRemove={() => remove(index)}
-                onDuplicate={compact ? undefined : () => add(item, index + 1)}
+                onDuplicate={compact ? undefined : () => add(structuredClone(item), index + 1)}
               />
             );
             if (!compact) {
               return (
                 <ItemCard
-                  key={ids.ids[index]}
+                  key={ids[index]}
                   itemView={itemView}
                   path={itemPath}
                   value={item}
@@ -558,12 +644,13 @@ function ListField({ name, target, path, value, required }: FieldProps) {
             }
             return (
               <div
-                key={ids.ids[index]}
+                key={ids[index]}
                 className={invalidClass("row-item", itemPath, editor)}
                 data-path={pathKey(itemPath)}
                 onBlur={event => {
                   // Leaving a row empty removes it.
-                  if (item === "" && typeToAdd && !event.currentTarget.contains(event.relatedTarget)) remove(index);
+                  const empty = typeof item === "string" && textOf(item) === "";
+                  if (empty && typeToAdd && !event.currentTarget.contains(event.relatedTarget)) remove(index);
                 }}
               >
                 <div className="row">
@@ -579,7 +666,7 @@ function ListField({ name, target, path, value, required }: FieldProps) {
                       onChange={next => editor.set(itemPath, next ?? "")}
                     />
                   ) : (
-                    <pre className="raw">{JSON.stringify(item)}</pre>
+                    <pre className="raw">{showJson(item)}</pre>
                   )}
                   {buttons}
                 </div>
@@ -588,7 +675,7 @@ function ListField({ name, target, path, value, required }: FieldProps) {
             );
           })}
           {compact && typeToAdd && (
-            <div key={ids.next} className="row-item draft">
+            <div key="draft" className="row-item draft">
               <div className="row">
                 <input
                   type="text"
@@ -598,10 +685,12 @@ function ListField({ name, target, path, value, required }: FieldProps) {
                   spellCheck={false}
                   autoComplete="off"
                   onChange={event => {
-                    const text = event.target.value;
-                    const numeric = firstKind !== "string" && text.trim() !== "" && Number.isFinite(Number(text));
+                    const typed = event.target.value;
+                    const item =
+                      firstKind === "string" ? textInput(typed, false) : numberInput(typed, firstKind === "integer");
+                    if (item === undefined || item === "") return;
                     focusRow.current = items.length;
-                    add(numeric ? Number(text) : text);
+                    add(item);
                   }}
                 />
               </div>
@@ -628,21 +717,24 @@ function MapField({ name, target, path, value, required }: FieldProps) {
   const editor = useEditor();
   const valueView = view(target.additional ?? {});
   const entries = isObject(value) ? Object.entries(value) : [];
-  const ids = useItemIds(entries.length);
   const [newKey, setNewKey] = useState("");
   const [newValue, setNewValue] = useState("");
+  const keyInput = useRef<HTMLInputElement>(null);
   const taken = (key: string) => entries.some(([existing]) => existing === key);
   const example = isObject(target.examples[0]) ? Object.entries(target.examples[0])[0] : undefined;
+  const candidate = stripReserved(newKey).trim();
+  const usable = candidate !== "" && candidate !== "__proto__" && !taken(candidate);
 
+  // Each add, rename, and remove is its own undo step.
   const write = (next: [string, Json][]) =>
-    editor.set(path, next.length === 0 && !required ? undefined : Object.fromEntries(next));
+    editor.replace(path, next.length === 0 && !required ? undefined : Object.fromEntries(next));
 
   const addEntry = () => {
-    const key = newKey.trim();
-    if (!key || taken(key) || key === "__proto__") return;
-    write([...entries, [key, newValue]]);
+    if (!usable) return false;
+    write([...entries, [candidate, textInput(newValue, false)]]);
     setNewKey("");
     setNewValue("");
+    return true;
   };
 
   return (
@@ -657,14 +749,14 @@ function MapField({ name, target, path, value, required }: FieldProps) {
       <div className="rows">
         {entries.map(([key, entryValue], index) => (
           <div
-            key={ids.ids[index]}
+            key={index}
             className={invalidClass("row-item", [...path, key], editor)}
             data-path={pathKey([...path, key])}
           >
             <div className="row pair">
               <KeyInput
                 value={key}
-                isTaken={candidate => candidate !== key && taken(candidate)}
+                isTaken={other => other !== key && taken(other)}
                 onRename={renamed => write(entries.map(entry => (entry[0] === key ? [renamed, entry[1]] : entry)))}
               />
               {fits(valueView, entryValue) ? (
@@ -677,16 +769,14 @@ function MapField({ name, target, path, value, required }: FieldProps) {
                   onChange={next => editor.set([...path, key], next ?? "")}
                 />
               ) : (
-                <pre className="raw">{JSON.stringify(entryValue)}</pre>
+                <pre className="raw">{showJson(entryValue)}</pre>
               )}
               <button
                 type="button"
                 className="mini danger"
                 title="Remove"
-                onClick={() => {
-                  ids.ids.splice(index, 1);
-                  write(entries.filter(entry => entry[0] !== key));
-                }}
+                aria-label={`Remove ${key}`}
+                onClick={() => write(entries.filter(entry => entry[0] !== key))}
               >
                 ×
               </button>
@@ -694,10 +784,18 @@ function MapField({ name, target, path, value, required }: FieldProps) {
             <Problems path={[...path, key]} />
           </div>
         ))}
-        <div className="row-item draft">
+        <div
+          className="row-item draft"
+          onBlur={event => {
+            // Leaving the row adds what was typed, so nothing typed here is silently left out.
+            if (!event.currentTarget.contains(event.relatedTarget)) addEntry();
+          }}
+        >
           <div className="row pair">
             <input
+              ref={keyInput}
               type="text"
+              data-local-edit
               aria-label={`New ${name} name`}
               value={newKey}
               placeholder={example ? `Name, e.g. ${example[0]}` : "Name"}
@@ -708,21 +806,28 @@ function MapField({ name, target, path, value, required }: FieldProps) {
             />
             <input
               type="text"
+              data-local-edit
               aria-label={`New ${name} value`}
               value={newValue}
               placeholder={example ? `Value, e.g. ${String(example[1])}` : "Value"}
               spellCheck={false}
               autoComplete="off"
               onChange={event => setNewValue(event.target.value)}
-              onKeyDown={event => event.key === "Enter" && addEntry()}
+              onKeyDown={event => {
+                if (event.key === "Enter" && addEntry()) keyInput.current?.focus();
+              }}
             />
-            <button type="button" className="mini" disabled={!newKey.trim() || taken(newKey.trim())} onClick={addEntry}>
+            <button type="button" className="mini" disabled={!usable} onClick={addEntry}>
               Add
             </button>
           </div>
-          {newKey.trim() && taken(newKey.trim()) && (
-            <p className="problems-inline">“{newKey.trim()}” is already in the list.</p>
+          {candidate !== "" && !usable && (
+            <p className="problems-inline">
+              {taken(candidate) ? `“${candidate}” is already in the list.` : `“${candidate}” cannot be used as a name.`}{" "}
+              It is not added.
+            </p>
           )}
+          {candidate === "" && newValue !== "" && <p className="problems-inline">Give it a name to add it.</p>}
         </div>
       </div>
     </section>
@@ -740,7 +845,7 @@ function KeyInput({
   onRename(key: string): void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const candidate = (draft ?? value).trim();
+  const candidate = stripReserved(draft ?? value).trim();
   const bad = draft !== null && (candidate === "" || candidate === "__proto__" || isTaken(candidate));
   const finish = () => {
     if (draft !== null && !bad && candidate !== value) onRename(candidate);
@@ -749,7 +854,8 @@ function KeyInput({
   return (
     <input
       type="text"
-      aria-label="Name"
+      data-local-edit
+      aria-label={`Name (${value})`}
       className={bad ? "bad" : undefined}
       title={bad ? "This name is empty or already used; it will be kept as it was." : undefined}
       value={draft ?? value}
@@ -771,27 +877,47 @@ function JsonField({ name, target, path, value }: FieldProps) {
     setDraft(null);
     setBroken(false);
   }, [editor.epoch]);
-  const shown = draft ?? (value === undefined || value === null ? "" : JSON.stringify(value, null, 2));
   const example = target.examples[0];
+  const reset = (
+    <button
+      type="button"
+      className="mini"
+      onClick={() => {
+        setDraft(null);
+        setBroken(false);
+        editor.set(path, undefined);
+      }}
+    >
+      Reset
+    </button>
+  );
 
+  // JSON has no way to write an unquoted ${VAR}; show such a value without offering to edit it.
+  if (value !== undefined && value !== null && hasRawPlaceholder(value)) {
+    return (
+      <div className="field wide" data-path={pathKey(path)}>
+        <div className="field-head">
+          <span className="field-name">{name}</span>
+          <span className="tag">JSON</span>
+          {reset}
+        </div>
+        <pre className="raw">{showJson(value, 2)}</pre>
+        <p className="desc">
+          This value contains an unquoted placeholder, which cannot be edited as JSON. It is kept as it is. Reset it to
+          enter a new value.
+        </p>
+        <Problems path={path} />
+      </div>
+    );
+  }
+
+  const shown = draft ?? (value === undefined || value === null ? "" : toJsonText(value));
   return (
     <div className={broken ? "field wide invalid" : "field wide"} data-path={pathKey(path)}>
       <div className="field-head">
         <span className="field-name">{name}</span>
         <span className="tag">JSON</span>
-        {value !== undefined && (
-          <button
-            type="button"
-            className="mini"
-            onClick={() => {
-              setDraft(null);
-              setBroken(false);
-              editor.set(path, undefined);
-            }}
-          >
-            Reset
-          </button>
-        )}
+        {value !== undefined && reset}
       </div>
       <textarea
         aria-label={name}
@@ -800,7 +926,7 @@ function JsonField({ name, target, path, value }: FieldProps) {
         placeholder={example === undefined ? "" : `e.g. ${JSON.stringify(example)}`}
         spellCheck={false}
         onChange={event => {
-          const text = event.target.value;
+          const text = stripReserved(event.target.value);
           setDraft(text);
           if (text.trim() === "") {
             setBroken(false);
@@ -808,7 +934,7 @@ function JsonField({ name, target, path, value }: FieldProps) {
             return;
           }
           try {
-            editor.set(path, JSON.parse(text) as Json);
+            editor.set(path, fromJsonText(text));
             setBroken(false);
           } catch {
             setBroken(true);
@@ -819,7 +945,9 @@ function JsonField({ name, target, path, value }: FieldProps) {
       <Description text={target.description} />
       {broken && (
         <ul className="problems">
-          <li className="error">Not valid JSON yet. The last valid value is kept until this parses.</li>
+          <li className="error">
+            Not valid JSON, so this text is not in the file. The file still has the last valid value.
+          </li>
         </ul>
       )}
       <Problems path={path} />

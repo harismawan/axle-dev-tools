@@ -1,6 +1,7 @@
 // Turns the vendored axle JSON Schema into the shapes the editor renders.
 
 import raw from "../schema/axle.schema.json";
+import { textOf } from "./raw";
 import type { Json, SchemaNode } from "./types";
 import { isObject } from "./types";
 
@@ -196,7 +197,8 @@ export function blank(target: View): Json {
 }
 
 function text(value: Json | undefined): string {
-  return typeof value === "string" || typeof value === "number" ? String(value) : "";
+  if (typeof value === "string") return textOf(value);
+  return typeof value === "number" ? String(value) : "";
 }
 
 function hostUrl(host: Json | undefined): string {

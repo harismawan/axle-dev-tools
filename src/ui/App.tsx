@@ -12,7 +12,7 @@ import { validate } from "../core/validate";
 import { loadYaml, toYaml } from "../core/yaml";
 import type { Editor, Reveal } from "./context";
 import { EditorContext, indexIssues } from "./context";
-import { Field, StructFields } from "./fields";
+import { Field, showJson, StructFields } from "./fields";
 import { useHistory } from "./store";
 
 /** Same cap axle applies to its config file. */
@@ -20,7 +20,14 @@ const MAX_FILE_BYTES = 32 * 1024 * 1024;
 
 interface Loaded {
   name: string;
+  /** Comments in the opened file (not kept). */
   comments: number;
+  /** Anchors, aliases, and merge keys in the opened file (written out in full). */
+  expanded: number;
+  /** Variables whose placeholder the editor cannot keep exactly (see `savingRisks`). */
+  risks: string[];
+  /** Bumped for every file opened, so form state from the previous file is dropped. */
+  session: number;
 }
 
 type Tab = "yaml" | "problems" | "env";
@@ -57,6 +64,7 @@ export function App() {
       issues,
       reveal,
       set: (path: Path, value: Json | undefined) => history.edit(current => setIn(current, path, value), pathKey(path)),
+      replace: (path: Path, value: Json | undefined) => history.edit(current => setIn(current, path, value)),
       apply: edit => history.edit(edit),
     }),
     // `history.edit` only dispatches; it does not change between renders in any way that matters.
@@ -64,10 +72,10 @@ export function App() {
     [doc, history.epoch, issues, reveal],
   );
 
-  const start = (name: string, next: JsonObject, comments: number) => {
+  const start = (name: string, next: JsonObject, comments = 0, expanded = 0, risks: string[] = []) => {
     history.reset(next);
     setSavedYaml(toYaml(next));
-    setLoaded({ name, comments });
+    setLoaded(previous => ({ name, comments, expanded, risks, session: (previous?.session ?? 0) + 1 }));
     setLoadErrors(null);
     setSectionId(sections[0]!.id);
     setReveal(null);
@@ -77,7 +85,7 @@ export function App() {
 
   const openText = (name: string, text: string) => {
     const result = loadYaml(text);
-    if (result.ok) start(name, result.doc, result.comments);
+    if (result.ok) start(name, result.doc, result.comments, result.expanded, result.risks);
     else setLoadErrors({ name, errors: result.errors });
   };
 
@@ -87,7 +95,14 @@ export function App() {
       setLoadErrors({ name: file.name, errors: ["The file is larger than 32 MiB, which is more than axle accepts."] });
       return;
     }
-    openText(file.name, await file.text());
+    try {
+      openText(file.name, await file.text());
+    } catch (error) {
+      setLoadErrors({
+        name: file.name,
+        errors: [`The file could not be read: ${error instanceof Error ? error.message : String(error)}`],
+      });
+    }
   };
 
   const download = () => {
@@ -98,7 +113,8 @@ export function App() {
     document.body.append(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    // Revoked later: some browsers start reading the blob only after this function returns.
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
     setSavedYaml(yaml);
   };
 
@@ -142,6 +158,8 @@ export function App() {
       if (key === "s") {
         event.preventDefault();
         shortcuts.current.download();
+      } else if (event.target instanceof HTMLElement && event.target.closest("[data-local-edit]")) {
+        // A box that holds text not yet in the config: leave undo to the browser there.
       } else if (key === "z") {
         event.preventDefault();
         if (event.shiftKey) shortcuts.current.redo();
@@ -216,7 +234,7 @@ export function App() {
           </button>
           <p className="muted">or drop the file anywhere on this page</p>
           <div className="welcome-alt">
-            <button type="button" onClick={() => start("axle.yaml", {}, 0)}>
+            <button type="button" onClick={() => start("axle.yaml", {})}>
               Start from an empty config
             </button>
             <button type="button" onClick={() => openText("axle.yaml", sampleYaml)}>
@@ -263,7 +281,7 @@ export function App() {
           <button
             type="button"
             onClick={() => {
-              if (confirmDiscard()) start("axle.yaml", {}, 0);
+              if (confirmDiscard()) start("axle.yaml", {});
             }}
           >
             New
@@ -308,11 +326,33 @@ export function App() {
 
         <main className="main" ref={mainRef}>
           {loadErrorBox}
-          {loaded.comments > 0 && (
+          {loaded.risks.length > 0 && (
+            <div className="notice error" role="alert">
+              <strong>Saving may change what axle loads.</strong>
+              <p>
+                {loaded.name} uses{" "}
+                {loaded.risks.map((name, index) => (
+                  <span key={name}>
+                    {index > 0 && ", "}
+                    <code>{`\${${name}}`}</code>
+                  </span>
+                ))}{" "}
+                in a way this editor cannot write back exactly (for example inside a multi-line quoted text, or next to
+                a YAML anchor). For some values of {loaded.risks.length === 1 ? "that variable" : "those variables"}{" "}
+                axle would read the saved file differently. Edit those lines by hand, or check the result with{" "}
+                <code>axle check</code> using the values you deploy with.
+              </p>
+            </div>
+          )}
+          {(loaded.comments > 0 || loaded.expanded > 0) && (
             <div className="notice">
-              {loaded.name} has {loaded.comments} comment{loaded.comments === 1 ? "" : "s"}. They are not kept in the
-              downloaded file.
-              <button type="button" className="mini" onClick={() => setLoaded({ ...loaded, comments: 0 })}>
+              <span>
+                {loaded.comments > 0 &&
+                  `${loaded.name} has ${loaded.comments} comment${loaded.comments === 1 ? "" : "s"}. They are not kept in the downloaded file. `}
+                {loaded.expanded > 0 &&
+                  "The file uses YAML anchors or merge keys (&, *, <<). They are written out in full, so the shared parts become separate copies."}
+              </span>
+              <button type="button" className="mini" onClick={() => setLoaded({ ...loaded, comments: 0, expanded: 0 })}>
                 OK
               </button>
             </div>
@@ -321,13 +361,13 @@ export function App() {
           <p className="desc">{section.blurb}</p>
           {flat && onlyField ? (
             <StructFields
-              key={section.id}
+              key={`${loaded.session}/${section.id}`}
               target={onlyField}
               path={[section.fields[0]!]}
               value={isObject(doc[section.fields[0]!]) ? (doc[section.fields[0]!] as JsonObject) : {}}
             />
           ) : (
-            <div className="grid" key={section.id}>
+            <div className="grid" key={`${loaded.session}/${section.id}`}>
               {section.fields.map(field => {
                 const target = propView(rootView, field);
                 if (!target) return null;
@@ -348,11 +388,39 @@ export function App() {
         </main>
 
         <aside className="side">
-          <div className="tabs" role="tablist">
-            <button type="button" role="tab" aria-selected={tab === "yaml"} onClick={() => setTab("yaml")}>
+          <div
+            className="tabs"
+            role="tablist"
+            aria-label="Output"
+            onKeyDown={event => {
+              if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+              const order: Tab[] = ["yaml", "problems", "env"];
+              const step = event.key === "ArrowRight" ? 1 : order.length - 1;
+              const next = order[(order.indexOf(tab) + step) % order.length]!;
+              setTab(next);
+              document.getElementById(`tab-${next}`)?.focus();
+            }}
+          >
+            <button
+              type="button"
+              role="tab"
+              id="tab-yaml"
+              tabIndex={tab === "yaml" ? 0 : -1}
+              aria-controls="side-panel"
+              aria-selected={tab === "yaml"}
+              onClick={() => setTab("yaml")}
+            >
               YAML
             </button>
-            <button type="button" role="tab" aria-selected={tab === "problems"} onClick={() => setTab("problems")}>
+            <button
+              type="button"
+              role="tab"
+              id="tab-problems"
+              tabIndex={tab === "problems" ? 0 : -1}
+              aria-controls="side-panel"
+              aria-selected={tab === "problems"}
+              onClick={() => setTab("problems")}
+            >
               Problems
               {errorCount > 0 ? (
                 <span className="badge error">{errorCount}</span>
@@ -360,14 +428,22 @@ export function App() {
                 warningCount > 0 && <span className="badge warning">{warningCount}</span>
               )}
             </button>
-            <button type="button" role="tab" aria-selected={tab === "env"} onClick={() => setTab("env")}>
+            <button
+              type="button"
+              role="tab"
+              id="tab-env"
+              tabIndex={tab === "env" ? 0 : -1}
+              aria-controls="side-panel"
+              aria-selected={tab === "env"}
+              onClick={() => setTab("env")}
+            >
               Env vars
               {envVars.length > 0 && <span className="count">{envVars.length}</span>}
             </button>
           </div>
 
           {tab === "yaml" && (
-            <div className="panel">
+            <div className="panel" id="side-panel" role="tabpanel" aria-labelledby="tab-yaml">
               <div className="panel-bar">
                 <span className="muted">
                   {yaml === "" ? "Empty file: every field is at its default." : `${yaml.split("\n").length - 1} lines`}
@@ -392,7 +468,7 @@ export function App() {
           )}
 
           {tab === "problems" && (
-            <div className="panel">
+            <div className="panel" id="side-panel" role="tabpanel" aria-labelledby="tab-problems">
               {issues.all.length === 0 ? (
                 <p className="muted pad">No problems found in field types and ranges.</p>
               ) : (
@@ -409,13 +485,14 @@ export function App() {
               )}
               <p className="fine pad">
                 This checks each field on its own. Rules that span fields (for example <code>http_listen</code> needing{" "}
-                <code>tls</code>, or duplicate routes) are only checked by <code>axle check -c {loaded.name}</code>.
+                <code>tls</code>, or duplicate routes), file paths, and the syntax of addresses and URLs are only
+                checked by <code>axle check -c {loaded.name}</code>.
               </p>
             </div>
           )}
 
           {tab === "env" && (
-            <div className="panel">
+            <div className="panel" id="side-panel" role="tabpanel" aria-labelledby="tab-env">
               {envVars.length === 0 ? (
                 <p className="muted pad">
                   No environment variables. Any field can use one: type <code>{"${NAME}"}</code> or{" "}
@@ -482,7 +559,7 @@ function UnknownTopLevel() {
                     Remove
                   </button>
                 </div>
-                <pre className="raw">{JSON.stringify(editor.doc[key], null, 2)}</pre>
+                <pre className="raw">{showJson(editor.doc[key]!, 2)}</pre>
               </div>
             ))}
           </section>

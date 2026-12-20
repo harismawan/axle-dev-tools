@@ -43,3 +43,6 @@ export function sameDuration(a: string, b: string): boolean {
   const left = parseDuration(a);
   return left !== null && left === parseDuration(b);
 }
+
+/** Axle rejects any duration longer than this (365 days). */
+export const MAX_DURATION = 365n * 86_400n * SEC;

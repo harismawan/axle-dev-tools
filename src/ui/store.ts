@@ -1,7 +1,7 @@
 import { useReducer } from "react";
 import type { JsonObject } from "../core/types";
 
-interface History {
+export interface History {
   past: JsonObject[];
   present: JsonObject;
   future: JsonObject[];
@@ -12,7 +12,7 @@ interface History {
   epoch: number;
 }
 
-type Action =
+export type Action =
   | { type: "edit"; edit: (doc: JsonObject) => JsonObject; key: string | null; at: number }
   | { type: "undo" }
   | { type: "redo" }
@@ -21,7 +21,7 @@ type Action =
 const MAX_STEPS = 200;
 const BURST_MS = 1000;
 
-function reduce(state: History, action: Action): History {
+export function reduce(state: History, action: Action): History {
   switch (action.type) {
     case "edit": {
       const next = action.edit(state.present);
@@ -69,15 +69,10 @@ function reduce(state: History, action: Action): History {
   }
 }
 
+export const emptyHistory: History = { past: [], present: {}, future: [], lastKey: null, lastAt: 0, epoch: 0 };
+
 export function useHistory() {
-  const [state, dispatch] = useReducer(reduce, {
-    past: [],
-    present: {},
-    future: [],
-    lastKey: null,
-    lastAt: 0,
-    epoch: 0,
-  });
+  const [state, dispatch] = useReducer(reduce, emptyHistory);
   return {
     doc: state.present,
     epoch: state.epoch,

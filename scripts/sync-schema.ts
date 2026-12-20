@@ -25,4 +25,4 @@ for (const [from, to] of copies) {
   if (changed) await Bun.write(target, text);
   console.log(`${changed ? "updated  " : "unchanged"} ${to}`);
 }
-console.log("Run `bun test` to check the editor still understands the schema.");
+console.log("Run `bun run test` and `bun run test:axle` to check the editor still agrees with axle.");

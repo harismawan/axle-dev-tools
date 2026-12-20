@@ -1,19 +1,21 @@
 import { expect, test } from "bun:test";
-import { collectEnvVars, hasEnvExpr } from "./env";
+import { collectEnvVars } from "./env";
+import { hasPlaceholder } from "./placeholder";
+import { raw } from "./raw";
 
 test("detects ${VAR} expressions", () => {
-  expect(hasEnvExpr("${JWT_SECRET}")).toBe(true);
-  expect(hasEnvExpr("http://${HOST:-localhost}:80")).toBe(true);
-  expect(hasEnvExpr("${KEY:?must be set}")).toBe(true);
-  expect(hasEnvExpr("plain")).toBe(false);
-  expect(hasEnvExpr("costs $5")).toBe(false);
-  expect(hasEnvExpr("${}")).toBe(false);
-  expect(hasEnvExpr("${1BAD}")).toBe(false);
+  expect(hasPlaceholder("${JWT_SECRET}")).toBe(true);
+  expect(hasPlaceholder("http://${HOST:-localhost}:80")).toBe(true);
+  expect(hasPlaceholder("${KEY:?must be set}")).toBe(true);
+  expect(hasPlaceholder("plain")).toBe(false);
+  expect(hasPlaceholder("costs $5")).toBe(false);
+  expect(hasPlaceholder("${}")).toBe(false);
+  expect(hasPlaceholder("${1BAD}")).toBe(false);
 });
 
 test("treats $$ as an escaped dollar sign", () => {
-  expect(hasEnvExpr("$${NOT_A_VAR}")).toBe(false);
-  expect(hasEnvExpr("$$${REAL}")).toBe(true);
+  expect(hasPlaceholder("$${NOT_A_VAR}")).toBe(false);
+  expect(hasPlaceholder("$$${REAL}")).toBe(true);
 });
 
 test("collects variables with their default and required message", () => {
@@ -24,10 +26,11 @@ test("collects variables with their default and required message", () => {
       { auth: { api_key: { keys: ["${API_KEY:?set an API key}"] } } },
     ],
     name: "$${ESCAPED}",
+    server: { max_connections: raw("${USERS_HOST:-9}") },
   });
   expect(vars).toEqual([
     { name: "API_KEY", defaults: [], required: true, uses: 1 },
     { name: "JWT_SECRET", defaults: [], required: false, uses: 1 },
-    { name: "USERS_HOST", defaults: ["https://users.internal"], required: false, uses: 2 },
+    { name: "USERS_HOST", defaults: ["https://users.internal", "9"], required: false, uses: 3 },
   ]);
 });

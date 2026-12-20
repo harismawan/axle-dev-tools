@@ -1,0 +1,17 @@
+# Prints the config axle loads from a YAML file read on stdin, as JSON.
+# Used by `bun run test:axle` to compare what axle loads before and after the editor rewrites a file.
+#
+#   AXLE_REPO=/path/to/axle bun run test:axle
+#
+# The `axle` dependency path below is rewritten by axle-check/build.ts.
+[package]
+name = "axle-config-dump"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axle = { path = "../../../axle", default-features = false }
+serde_json = "1"
+
+[workspace]

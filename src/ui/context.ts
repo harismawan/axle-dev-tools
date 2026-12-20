@@ -44,8 +44,10 @@ export interface Editor {
   epoch: number;
   issues: IssueIndex;
   reveal: Reveal | null;
-  /** Set (or with `undefined`, remove) the value at `path`. */
+  /** Set (or with `undefined`, remove) the value at `path`. Quick edits to one field undo together. */
   set(path: Path, value: Json | undefined): void;
+  /** Like `set`, but always its own undo step. For adding and removing entries. */
+  replace(path: Path, value: Json | undefined): void;
   /** Apply a structural edit such as inserting or moving a list item. */
   apply(edit: (doc: JsonObject) => JsonObject): void;
 }

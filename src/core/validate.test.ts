@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { raw } from "./raw";
 import { loadYaml } from "./yaml";
 import { validate } from "./validate";
 import type { JsonObject } from "./types";
@@ -77,19 +78,83 @@ test("null is only accepted where the field is optional", () => {
   ]);
 });
 
-test("${VAR} expressions are accepted in any scalar field", () => {
+test("an unquoted ${VAR} is accepted in any scalar field", () => {
   expect(
     validate({
-      server: { max_connections: "${MAX_CONN}", tcp_nodelay: "${NODELAY:-true}", timeout: "${TIMEOUT:-3s}" },
+      server: { max_connections: raw("${MAX_CONN}"), tcp_nodelay: raw("${NODELAY:-true}"), timeout: "${TIMEOUT:-3s}" },
       logging: { format: "${LOG_FORMAT}" },
-      rate_limit: { per_second: "${RATE}" },
-      endpoints: [{ path: "/", backends: [{ retry_on_status: ["${RETRY_STATUS}"], hosts: ["${HOST}"] }] }],
+      rate_limit: { per_second: raw("${RATE}") },
+      auth: { jwt: { issuer: raw("${ISSUER}") } },
+      endpoints: [{ path: "/", backends: [{ retry_on_status: [raw("${RETRY_STATUS}")], hosts: [raw("${HOST}")] }] }],
     }),
   ).toEqual([]);
-  expect(problems({ server: { max_connections: "lots" } })).toEqual([
-    "server.max_connections: Expected a number, got text",
+  expect(problems({ server: { tls: raw("${TLS}") } })).toEqual([]);
+});
+
+test("a quoted ${VAR} in a number or on/off field is an error, because axle reads text there", () => {
+  expect(problems({ server: { max_connections: "${MAX_CONN}", tcp_nodelay: "${NODELAY}" } })).toEqual([
+    "server.tcp_nodelay: Quoted, so axle reads text where it needs true or false. Write the ${...} without quotes",
+    "server.max_connections: Quoted, so axle reads text where it needs a number. Write the ${...} without quotes",
   ]);
-  expect(problems({ server: { tls: "${TLS}" } })).toEqual(["server.tls: Expected an object, got text"]);
+});
+
+test("values kept as written are checked the way axle reads them", () => {
+  expect(
+    problems({
+      server: {
+        max_connections: raw("lots"),
+        pool_max_idle_per_host: raw("1.0"),
+        max_body_bytes: raw("0"),
+        cache_total_max_bytes: raw("9007199254740993"),
+        access_log: raw("yes"),
+        tcp_nodelay: raw("maybe"),
+      },
+      rate_limit: { per_second: raw("1_0.5") },
+      tracing: { sample_ratio: raw("${R} ") },
+      name: raw("${N:?need: it #now}"),
+    }),
+  ).toEqual([
+    "server.max_body_bytes: Must be at least 1",
+    "server.pool_max_idle_per_host: Expected a whole number",
+    "server.tcp_nodelay: Expected true or false, got text",
+    "server.access_log: Expected true or false, exactly (axle does not accept yes, no, on or off)",
+    "server.max_connections: Expected a number, got text",
+    "tracing.sample_ratio: Cannot be written without quotes as it is. Remove spaces at the ends, line breaks, and YAML punctuation outside the ${...}",
+    "rate_limit.per_second: Expected a number, got text",
+  ]);
+});
+
+test("values axle cannot load are reported, also inside free-form JSON", () => {
+  expect(
+    problems({
+      server: { pool_max_idle_per_host: raw("-0") },
+      rate_limit: { per_second: raw(".inf") },
+      endpoints: [{ path: "/", backends: [{ fallback: { ok: 1, list: [raw(".nan")], nested: { n: raw("1e400") } } }] }],
+    }),
+  ).toEqual([
+    "server.pool_max_idle_per_host: Write 0 without the minus sign",
+    "rate_limit.per_second: Infinity and NaN are not accepted by axle",
+    "endpoints[0].backends[0].fallback.list[0]: Infinity and NaN are not accepted by axle",
+    "endpoints[0].backends[0].fallback.nested.n: Infinity and NaN are not accepted by axle",
+  ]);
+});
+
+test("durations: zero where axle forbids it, and the 365 day cap", () => {
+  expect(
+    problems({
+      server: { timeout: "0s", idle_timeout: "0ms", upstream_tcp_keepalive: "0s", shutdown_timeout: "366d" },
+      cors: { max_age: "2y" },
+      endpoints: [
+        { path: "/", cache_ttl: "0s", cache_stale_while_revalidate: "0s", backends: [{ retry_backoff: "0ms" }] },
+      ],
+    }),
+  ).toEqual([
+    "server.timeout: Must be greater than 0",
+    "server.shutdown_timeout: Longer than the 365 days axle allows",
+    "server.idle_timeout: Must be greater than 0",
+    "cors.max_age: Longer than the 365 days axle allows",
+    "endpoints[0].cache_ttl: Must be greater than 0",
+  ]);
 });
 
 test("upstream hosts are a URL or a weighted object", () => {

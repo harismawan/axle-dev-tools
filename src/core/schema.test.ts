@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { layouts, sections } from "./layout";
+import { raw as rawValue } from "./raw";
 import { blank, definition, propView, rootSchema, rootView, summarize, view } from "./schema";
 import type { SchemaNode } from "./types";
 
@@ -111,6 +112,7 @@ test("summarizes list items for their card titles", () => {
   expect(summarize("EndpointConfig", { path: "/v1/users/{id}", method: "post" })).toBe("POST /v1/users/{id}");
   expect(summarize("EndpointConfig", { path: "/x", hosts: ["api.example.com"] })).toBe("GET api.example.com/x");
   expect(summarize("EndpointConfig", {})).toBe("");
+  expect(summarize("BackendConfig", { hosts: [rawValue("${USERS_HOST}")] })).toBe("${USERS_HOST}");
   expect(
     summarize("BackendConfig", { hosts: ["http://a:1", { url: "http://b:2", weight: 3 }], url_pattern: "/u" }),
   ).toBe("http://a:1 +1 /u");

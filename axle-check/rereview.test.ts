@@ -1,0 +1,163 @@
+// Findings from the second review: placeholders in places the editor cannot always represent.
+//
+// For each input, under each environment, one of two things must hold:
+// - axle loads the same config from the editor's output as from the input, or
+// - the editor said so when the file was opened (`risks` names the variable), so the user is
+//   warned before saving.
+// Silently changing the meaning is the only failure.
+
+import { beforeAll, expect, test } from "bun:test";
+import { loadYaml, toYaml } from "../src/core/yaml";
+import { validate } from "../src/core/validate";
+import { axleLoad, axleRepo, buildDump } from "./axle";
+
+let dump = "";
+beforeAll(() => {
+  const built = buildDump();
+  if (!built)
+    throw new Error(`Could not build the axle helper against ${axleRepo}. Set AXLE_REPO to an axle checkout.`);
+  dump = built;
+}, 600_000);
+
+const BASE = "endpoints:\n  - path: /a\n    backends:\n      - hosts: [http://h:1]\n";
+const be = (line: string) => BASE + line;
+const SECRET = "0123456789abcdef0123456789abcdef";
+
+const inputs: [string, string][] = [
+  ["flow list default with a comma", `auth:\n  api_key:\n    keys: [\${API_KEYS:-key-one, key-two}]\n${BASE}`],
+  ["flow list optional item", `auth:\n  api_key:\n    keys: [key-one, \${EXTRA_KEY}]\n${BASE}`],
+  ["flow list optional item, free-form", be("        fallback: [1, ${X}]\n")],
+  ["flow map default", `response_headers: {X-A: \${X:-b, X-C: d}}\n${BASE}`],
+  ["quoted multi-line, own line", `name: "a\n  \${X}\n  c"\n${BASE}`],
+  ["quoted multi-line, line start", `name: "a\n  \${X} c"\n${BASE}`],
+  ["plain multi-line", `name: a\n  \${X}\n  c\n${BASE}`],
+  ["folded block", `name: >\n  a\n  \${X}\n  c\n${BASE}`],
+  ["folded block, one line", `name: >-\n  \${X}\n${BASE}`],
+  ["block literal secret", `auth:\n  jwt:\n    secret: |-\n      \${JWT_SECRET}\n${BASE}`],
+  ["block literal keep", `name: |+\n  \${X}\n\n${BASE}`],
+  ["block literal clip, two lines", `name: |\n  a\n  \${X}\n${BASE}`],
+  ["quoted newline then placeholder", `name: "a\\n\${X}"\n${BASE}`],
+  ["quoted placeholder then newline", `name: "\${X}\\nrest"\n${BASE}`],
+  ["quoted mid-line placeholder, newlines", `name: "a\\nb \${X} c\\nd"\n${BASE}`],
+  [
+    "anchor and quoted default with escapes",
+    `cors:\n  allow_origin_regexes:\n    - &r "\${ORIGIN_RE:-^https://.*\\\\.example\\\\.com$}"\n${BASE}`,
+  ],
+  ["anchor and single-quoted default", `name: &n '\${X:-it''s}'\n${BASE}`],
+  ["anchor and quoted placeholder", `name: &n "p \${X}"\n${BASE}`],
+  ["!!str and quoted default", `name: !!str "\${X:-a\\nb}"\n${BASE}`],
+  ["plain continuation starting with a quote", `name: hello\n  "w \${X:-a\\\\b}"\n${BASE}`],
+  ["escaped brace in a default", `name: "\${X:-a\\x7Db}"\n${BASE}`],
+  ["!!str plain placeholder", `name: !!str \${X}\n${BASE}`],
+  ["plain key placeholder, free-form", be("        fallback:\n          ${X}: 1\n")],
+  ["plain key placeholder, header", `response_headers:\n  \${X}: v\n${BASE}`],
+  ["placeholder key in a typed block", `server:\n  \${K:-timeout}: 5s\n${BASE}`],
+  ["placeholder key at the top", `\${K:-name}: 0x1F\n${BASE}`],
+];
+
+const ENVS: Record<string, string | undefined>[] = [
+  {},
+  { X: "" },
+  { X: "x" },
+  { X: " a" },
+  { X: "a " },
+  { X: "x\ny" },
+  { X: "b\n" },
+  { X: "a\\nb" },
+  { X: "5" },
+  { API_KEYS: "solo", EXTRA_KEY: "key-two", ORIGIN_RE: "^x$", K: "name" },
+  { JWT_SECRET: `${SECRET}\n` },
+  { JWT_SECRET: SECRET },
+];
+
+test("placeholders the editor cannot represent are flagged, never silently changed", () => {
+  const silent: string[] = [];
+  const refused: string[] = [];
+  let compared = 0;
+  let flagged = 0;
+  for (const [label, input] of inputs) {
+    const loaded = loadYaml(input);
+    // Refusing to open a file is safe; it is counted so the test cannot pass by refusing everything.
+    if (!loaded.ok) {
+      refused.push(`${label}: ${loaded.errors[0]}`);
+      continue;
+    }
+    const output = toYaml(loaded.doc);
+    for (const env of ENVS) {
+      const clean = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined)) as Record<
+        string,
+        string
+      >;
+      const before = axleLoad(dump, input, clean);
+      if (!before.ok) continue;
+      compared += 1;
+      const after = axleLoad(dump, output, clean);
+      if (after.ok && JSON.stringify(after.config) === JSON.stringify(before.config)) continue;
+      if (loaded.risks.length > 0) {
+        flagged += 1;
+        continue;
+      }
+      silent.push(
+        `${label} with ${JSON.stringify(clean)}:\n  wrote: ${JSON.stringify(output)}\n  axle: ${after.ok ? "loads differently" : after.error}`,
+      );
+    }
+  }
+  console.log(`compared ${compared} loads; ${flagged} differences were flagged when the file was opened`);
+  if (refused.length) console.log(`refused to open:\n  ${refused.join("\n  ")}`);
+  expect(silent).toEqual([]);
+  expect(refused.length).toBeLessThan(4);
+  expect(compared).toBeGreaterThan(150);
+});
+
+test("characters axle's reader rejects are written as escapes", () => {
+  for (const ch of ["\\x7f", "\\x80", "\\x9f", "\\uFFFE", "\\uFFFF"]) {
+    // Header names and values reject these characters, so a name and free-form JSON are used.
+    const input = `name: "a${ch}b \${X}"\n${BASE}        fallback:\n          "k${ch}": "v ${ch}"\n`;
+    const before = axleLoad(dump, input, {});
+    expect(before.ok).toBe(true);
+    const loaded = loadYaml(input);
+    if (!loaded.ok) throw new Error(loaded.errors.join("\n"));
+    const after = axleLoad(dump, toYaml(loaded.doc), {});
+    expect(after).toEqual(before);
+  }
+});
+
+test("reserved characters written as escapes are refused, not reinterpreted", () => {
+  for (const input of [
+    `name: "\\uE002hello"\n${BASE}`,
+    `name: "\\uE0000\\uE001"\n${BASE}`,
+    `name: "a\\uE000b"\n${BASE}`,
+    `response_headers:\n  "\\uE003k": v\n${BASE}`,
+    be('        fallback:\n          a: "\\uE0025"\n'),
+  ]) {
+    const loaded = loadYaml(input);
+    expect(loaded.ok ? `opened: ${JSON.stringify(loaded.doc)}` : loaded.errors[0]).toContain("reserves for itself");
+  }
+});
+
+test("other valid files the editor used to refuse", () => {
+  const cases: [string, string][] = [
+    [
+      "two merge keys",
+      `request_headers: &d\n  X-A: a\nset_response_headers: &e\n  X-C: c\nresponse_headers:\n  <<: *d\n  <<: *e\n${BASE}`,
+    ],
+  ];
+  for (const [label, input] of cases) {
+    const before = axleLoad(dump, input, {});
+    const loaded = loadYaml(input);
+    if (!loaded.ok) throw new Error(`${label}: ${loaded.errors[0]}`);
+    expect(axleLoad(dump, toYaml(loaded.doc), {})).toEqual(before);
+    expect(validate(loaded.doc).filter(issue => issue.severity === "error")).toEqual([]);
+  }
+});
+
+test("duplicate keys that only collide after unescaping are refused", () => {
+  for (const input of [
+    `response_headers:\n  "X-$$": one\n  "X-$$": two\n${BASE}`,
+    `response_headers:\n  "X-\${A}": one\n  "X-\${A}": two\n${BASE}`,
+  ]) {
+    expect(axleLoad(dump, input, { A: "a" }).ok).toBe(false);
+    const loaded = loadYaml(input);
+    expect(loaded.ok ? "opened" : loaded.errors[0]).toContain("appears twice");
+  }
+});
