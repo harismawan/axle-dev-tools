@@ -1,0 +1,29 @@
+{
+  "name": "axle-dev-tools",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local developer tools for the Axle gateway: a form-based editor for axle.yaml",
+  "packageManager": "bun@1.5.0",
+  "engines": {
+    "bun": ">=1.5.0"
+  },
+  "scripts": {
+    "dev": "bun --hot ./index.html",
+    "build": "bun build ./index.html --outdir dist --minify",
+    "preview": "bun ./dist/index.html",
+    "test": "bun test src",
+    "e2e": "bun run build && bun e2e/smoke.ts",
+    "sync-schema": "bun scripts/sync-schema.ts"
+  },
+  "dependencies": {
+    "react": "19",
+    "react-dom": "19",
+    "yaml": "2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/react": "19",
+    "@types/react-dom": "19"
+  }
+}

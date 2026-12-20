@@ -1,0 +1,5 @@
+[fmt]
+printWidth = 120
+arrowParens = "avoid"
+# Copied from the axle repo by `bun run sync-schema`; keep them byte-identical.
+ignorePatterns = ["src/schema/axle.schema.json", "src/core/fixtures/"]

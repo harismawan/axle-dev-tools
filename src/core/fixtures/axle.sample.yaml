@@ -1,0 +1,184 @@
+version: 1
+name: axle-gateway
+
+server:
+  listen: "0.0.0.0:8080"
+  # Optional dedicated listener for /__health, /__ready, and /__metrics (recommended in production):
+  # admin_listen: "127.0.0.1:9090"
+  timeout: "3s"
+  max_body_bytes: 4194304 # 4 MiB
+  pool_max_idle_per_host: 128
+  pool_idle_timeout: "90s"
+  tcp_nodelay: true
+  metrics_enabled: true # GET /__metrics (Prometheus format, global + per-endpoint + per-backend)
+  health_enabled: true  # GET /__health & GET /__ready
+  shutdown_timeout: "10s"
+  access_log: false
+  request_id_header: "X-Request-Id"
+  # Trust upstream reverse proxies for real client IP extraction (X-Forwarded-For)
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "10.0.0.0/8"
+  # Optional response compression for JSON/buffered payloads
+  compression:
+    enabled: true
+    min_bytes: 1024
+    gzip: true
+    brotli: true
+  # Optional TLS termination (HTTPS + HTTP/2 ALPN + optional HTTP/3 QUIC)
+  # tls:
+  #   cert_path: "/etc/axle/tls.crt"
+  #   key_path: "/etc/axle/tls.key"
+  #   http3: true
+  #   min_version: "VersionTLS13"
+
+logging:
+  level: "info"
+  format: "pretty" # "pretty" | "json"
+
+# Opt-in Redis/Valkey cluster mode for sharing rate limits, L2 caches,
+# circuit breakers, and host health across replicas (disabled by default):
+# cluster:
+#   enabled: true
+#   redis:
+#     url: "${AXLE_REDIS_URL:-redis://127.0.0.1:6379}" # prefer rediss:// in production
+#     username: "${AXLE_REDIS_USER:-}"
+#     password: "${AXLE_REDIS_PASSWORD:-}"
+#     key_prefix: "axle:"
+#     timeout: "50ms"
+#     pool_size: 8
+#   rate_limit:
+#     enabled: true
+#     mode: "exact"          # "exact" (default) | "batched"
+#     max_batch: 16
+#     settle_interval: "50ms"
+#   cache:
+#     enabled: true
+#     max_entry_bytes: 1048576 # 1 MiB
+#   introspection:
+#     enabled: true
+#   circuit_breaker:
+#     enabled: true
+#   health:
+#     enabled: true
+#     max_remote_ejection_percent: 50
+
+cors:
+  allow_origins: ["*"]
+  allow_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+  allow_headers: ["Authorization", "Content-Type", "X-API-Key"]
+  expose_headers: ["X-Axle-Cache", "X-Request-Id"]
+  max_age: "12h"
+
+# Global lock-free GCRA rate limiter
+rate_limit:
+  per_second: 5000
+  burst: 10000
+  strategy: "ip" # "global" | "ip" | "header" | "api_key" | "jwt_claim"
+
+endpoints:
+  # 1. BFF fan-out & response aggregation (parallel backend calls + nested mapping + fallback + retries)
+  - path: "/v1/users/{id}/summary"
+    method: "GET"
+    timeout: "2s"
+    output_encoding: "json"
+    cache_ttl: "10s"
+    input_headers: ["Accept", "X-Request-Id"]
+    input_query_strings: ["lang"]
+    response_headers:
+      X-Gateway: "axle"
+    backends:
+      - hosts:
+          - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/users/{id}"
+        group: "user"
+        retries: 2
+        retry_backoff: "50ms"
+        allow: ["id", "name", "username", "email", "address.city"]
+        mapping:
+          email: "contact.email"
+          address.city: "city"
+        circuit_breaker:
+          max_errors: 5
+          timeout: "30s"
+
+      - hosts:
+          - "${POSTS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/posts?userId={id}"
+        group: "posts"
+        is_collection: true
+        # Static fallback JSON if posts service fails
+        fallback:
+          collection: []
+          degraded: true
+
+  # 2. Protected endpoint with JWT + claim propagation (also supports jwks_url)
+  # Required env var: JWT_SECRET (at least 32 bytes for HS256/HS384/HS512)
+  - path: "/v1/private/profile/{id}"
+    method: "GET"
+    output_encoding: "json"
+    auth:
+      jwt:
+        secret: "${JWT_SECRET}"
+        # jwks_url: "https://auth.example.com/.well-known/jwks.json"
+        # jwks_refresh_interval: "5m"
+        algorithm: "HS256"
+        header: "Authorization"
+        propagate_claims:
+          sub: "X-Auth-Subject"
+          role: "X-Auth-Role"
+    rate_limit:
+      per_second: 100
+      burst: 200
+      strategy: "ip"
+    backends:
+      - hosts:
+          - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/users/{id}"
+        deny: ["address.geo", "company"]
+
+  # 3. Protected endpoint with API Key
+  # Required env var: INTERNAL_API_KEY (non-empty)
+  - path: "/v1/internal/todos/{id}"
+    method: "GET"
+    output_encoding: "json"
+    auth:
+      api_key:
+        header: "X-API-Key"
+        keys:
+          - "${INTERNAL_API_KEY}"
+    backends:
+      - hosts:
+          - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/todos/{id}"
+
+  # 4. Zero-copy streaming No-Op pass-through (supports raw HTTP, SSE, WebSocket & gRPC/H2 trailers)
+  - path: "/v1/proxy/{*rest}"
+    method: "ANY"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    input_query_strings: ["*"]
+    backends:
+      - hosts:
+          - "${UPSTREAM_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/{rest}"
+
+  # 5. Optional built-in static / SPA file server (uncomment to serve a frontend bundle)
+  # - path: "/"
+  #   path_type: "prefix"
+  #   method: "GET"
+  #   static_files:
+  #     root: "/var/www/dist"
+  #     spa_fallback: "index.html"
+  #     precompressed: true
+
+# Optional standalone Layer 4 TCP/UDP proxy listeners:
+# l4:
+#   max_tcp_connections: 4096
+#   max_udp_sessions: 1024
+#   max_udp_sessions_per_port: 512
+#   tcp_drain_timeout: "5s"
+#   tcp:
+#     - listen: "0.0.0.0:5432"
+#       backends: ["127.0.0.1:15432"]
+#       sticky_ip: true
