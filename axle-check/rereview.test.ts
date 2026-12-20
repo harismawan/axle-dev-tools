@@ -324,3 +324,57 @@ test("fifth-review cases are flagged, refused, shown as errors, or kept exactly"
   }
   expect(silent).toEqual([]);
 });
+
+// --- Sixth review -------------------------------------------------------------------------------
+
+test("sixth-review cases are flagged, refused, shown as errors, or kept exactly", () => {
+  const cases: [string, string, Record<string, string>][] = [
+    [
+      "dash: value of fallback itself",
+      FB.replace("        fallback:\n", "        fallback:\n          ${X}\n"),
+      { X: "-" },
+    ],
+    ["dash: under a placeholder key", be("        ${K}:\n          k:\n            ${X}\n"), { K: "fallback", X: "-" }],
+    ["dash: made by two placeholders", FB + "          k:\n            ${X}${Y}\n", { X: "-" }],
+    [
+      "dash: two key variables",
+      FB +
+        '          k:\n            ${X}\n          "x-${X}": v\n          j:\n            ${Z}\n          "z-${Z}": v\n',
+      { X: "-", Z: "q" },
+    ],
+    [
+      "unset pair next to a key variable with no default",
+      "response_headers:\n  ${HDR}: v\n" +
+        be(
+          "        extra_headers:\n          X-${A:-a}: v\n        fallback:\n          k0: [\n            a,\n            ${D}${A}\n          ]\n",
+        ),
+      { HDR: "X-H" },
+    ],
+    [
+      "merge beside a placeholder key under a placeholder key",
+      "request_headers: &d\n  X-A: a\n${S}:\n  <<: *d\n  ${K}: v\n" + BASE,
+      { S: "response_headers", K: "X-A" },
+    ],
+    [
+      "merge of a flow map under a placeholder key",
+      "request_headers: &d {X-A: ${V:-a}}\n${S}:\n  <<: *d\n  X-B: b\n" + BASE,
+      { S: "response_headers" },
+    ],
+    ["block from the file with an indented default", "name: |\n  ${X:-  a}\n    b\n" + BASE, {}],
+    ["free-form null tag on quoted text", FB + '          k: !!null "x"\n', {}],
+  ];
+  const silent: string[] = [];
+  for (const [label, input, env] of cases) {
+    const loaded = loadYaml(input);
+    if (!loaded.ok) continue;
+    const before = axleLoad(dump, input, env);
+    const after = axleLoad(dump, toYaml(loaded.doc), env);
+    const same =
+      before.ok === after.ok && JSON.stringify(before.ok && before.config) === JSON.stringify(after.ok && after.config);
+    const shown =
+      riskIssues(loaded.doc, loaded.risks).length +
+      validate(loaded.doc).filter(issue => issue.severity === "error").length;
+    if (!same && shown === 0) silent.push(label);
+  }
+  expect(silent).toEqual([]);
+});

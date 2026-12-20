@@ -109,14 +109,64 @@ test("variables that differ only when unset together are caught when one is also
   expect(risks.map(risk => risk.name).sort()).toEqual(["A", "D"]);
 });
 
-test("a lone dash is probed exactly even next to other variables", () => {
+test("an unquoted placeholder on the line after its key in free-form JSON is marked", () => {
   const { risks } = open(`name: "\${NAME:-edge}"\n${BASE}        fallback:\n          k:\n            \${X}\n`);
-  expect(risks.map(risk => risk.name)).toEqual(["X"]);
+  expect(risks).toEqual([{ name: "X", values: [raw("${X}")] }]);
+});
+
+test("the same placeholder on the key's line is not marked", () => {
+  const { risks } = open(`${BASE}        fallback:\n          k: \${X}\n`);
+  expect(risks).toEqual([]);
+});
+
+test("a key variable that empties its key when unset does not hide a pair unset together", () => {
+  const { risks } = open(
+    `response_headers:\n  \${HDR}: v\n${BASE}        extra_headers:\n          X-\${A:-a}: v\n        fallback:\n          k0: [\n            a,\n            \${D}\${A}\n          ]\n`,
+  );
+  expect(risks.map(risk => risk.name).sort()).toEqual(["A", "D"]);
+});
+
+test("a merge beside a placeholder key under another placeholder key is a whole-file risk", () => {
+  const { risks } = open(`request_headers: &d\n  X-A: a\n\${S}:\n  <<: *d\n  \${K}: v\n${BASE}`);
+  expect(risks.every(risk => risk.values.length === 0)).toBe(true);
+  expect(risks.map(risk => risk.name).sort()).toEqual(["K", "S"]);
+});
+
+test("many anchored placeholders are each marked, not turned into one whole-file warning", () => {
+  const hosts = Array.from({ length: 40 }, (_, i) => `          - &h${i} "\${H${i}:-http://h${i}:1}"\n`).join("");
+  const quiet = Array.from({ length: 200 }, (_, i) => `    - "\${Q${i}:-10.0.0.${i % 250}/32}"\n`).join("");
+  const { risks } = open(
+    `server:\n  trusted_proxies:\n${quiet}endpoints:\n  - path: /a\n    backends:\n      - hosts:\n${hosts}`,
+  );
+  expect(risks).toHaveLength(40);
+  expect(risks.every(risk => risk.values.length === 1 && !risk.wholeFile)).toBe(true);
+});
+
+test("stopped early, places already found stay marked beside the whole-file warning", () => {
+  const text = `name: &n "p \${ENV}"\n${BASE}        group: &g "q \${ENV}"\n        url_pattern: "\${OTHER}"\n`;
+  const loaded = loadYaml(text);
+  if (!loaded.ok) throw new Error("not opened");
+  const partial = Array.from({ length: 40 }, (_, checks) => savingRisks(text, loaded.doc, [], { checks }));
+  const kept = partial.find(risks => risks.some(risk => risk.wholeFile && risk.values.length > 0));
+  expect(kept?.find(risk => risk.name === "ENV")?.values.sort()).toEqual(["p ${ENV}", "q ${ENV}"]);
+  // Never charged to a variable that does not change them.
+  for (const risks of partial) expect(risks.find(risk => risk.name === "OTHER")?.values ?? []).toEqual([]);
+});
+
+test("an unreadable group is split at the variable that broke it", () => {
+  // Without that, every anchored host would be found by halving a group of 240 variables.
+  const hosts = Array.from({ length: 40 }, (_, i) => `          - &h${i} "\${H${i}:-http://h${i}:1}"\n`).join("");
+  const quiet = Array.from({ length: 200 }, (_, i) => `    - "\${Q${i}:-10.0.0.${i % 250}/32}"\n`).join("");
+  const text = `server:\n  trusted_proxies:\n${quiet}endpoints:\n  - path: /a\n    backends:\n      - hosts:\n${hosts}`;
+  const loaded = loadYaml(text);
+  if (!loaded.ok) throw new Error("not opened");
+  const risks = savingRisks(text, loaded.doc, [], { ms: 1e9, checks: 400 });
+  expect(risks.filter(risk => risk.values.length === 1 && !risk.wholeFile)).toHaveLength(40);
 });
 
 test("stopped early, a variable already found risky also gets the whole-file warning", () => {
   // `ENV` changes two places; stopped after any number of checks, either both are found or the
-  // warning covers the whole file.
+  // warning also covers the whole file, keeping the places found so far.
   const text = `name: "a\n  \${ENV}\n  c"\n${BASE}        group: &g "p \${ENV}"\n`;
   const loaded = loadYaml(text);
   if (!loaded.ok) throw new Error("not opened");
@@ -124,7 +174,10 @@ test("stopped early, a variable already found risky also gets the whole-file war
   expect(full[0]!.values).toHaveLength(2);
   for (let checks = 0; checks < 60; checks++) {
     const partial = savingRisks(text, loaded.doc, [], { checks });
-    if (JSON.stringify(partial) !== JSON.stringify(full)) expect(partial).toEqual([{ name: "ENV", values: [] }]);
+    if (JSON.stringify(partial) === JSON.stringify(full)) continue;
+    expect(partial).toHaveLength(1);
+    expect(partial[0]!.values.length === 0 || partial[0]!.wholeFile === true).toBe(true);
+    for (const value of partial[0]!.values) expect(full[0]!.values).toContain(value);
   }
 });
 

@@ -13,6 +13,8 @@
 //   add several.
 // - block: text that was a `|` block scalar with a placeholder in it. Axle pastes the variable's
 //   lines into the block, so chomping (`|-`, `|+`) applies to them; quoted text would differ.
+//   A block read from the file is written back as it was; one typed into the form is checked
+//   first, since a default can change how the block reads.
 
 const RAW = "\uE002";
 const FLOW = "\uE003";
@@ -31,9 +33,20 @@ export function rawFlow(source: string): string {
   return FLOW + source;
 }
 
-/** Text to be written as a `|` block scalar. `chomp` is `""`, `"-"` or `"+"`. */
-export function asBlock(text: string, chomp: string): string {
-  return BLOCK + (chomp === "" ? "c" : chomp) + text;
+const CHOMP = { "": "c", "-": "-", "+": "+" } as Record<string, string>;
+const TYPED_CHOMP = { "": "C", "-": "_", "+": "=" } as Record<string, string>;
+
+/**
+ * Text to be written as a `|` block scalar. `chomp` is `""`, `"-"` or `"+"`. `typed` marks text
+ * typed into the form rather than read from the file.
+ */
+export function asBlock(text: string, chomp: string, typed = false): string {
+  return BLOCK + (typed ? TYPED_CHOMP : CHOMP)[chomp]! + text;
+}
+
+/** Whether a block value was typed into the form (not read from the file). */
+export function isTypedBlock(value: string): boolean {
+  return "C_=".includes(value[1] ?? "");
 }
 
 /** An unquoted value: `raw` or `flow`. */
@@ -52,7 +65,7 @@ export function isBlock(value: unknown): boolean {
 /** The chomping indicator of a block value: `""`, `"-"` or `"+"`. */
 export function blockChomp(value: string): string {
   const chomp = value[1] ?? "c";
-  return chomp === "c" ? "" : chomp;
+  return chomp === "c" || chomp === "C" ? "" : chomp === "_" ? "-" : chomp === "=" ? "+" : chomp;
 }
 
 /** The text of a string value, without its marker. */

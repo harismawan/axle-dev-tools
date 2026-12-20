@@ -516,10 +516,17 @@ test("whitespace-only multi-line text is written quoted, not as a block", () => 
   expect(toYaml({ name: "a\n\nb" })).toBe("name: |-\n  a\n\n  b\n");
 });
 
-test("a block whose default would change its indentation or leave it blank is written quoted", () => {
-  expect(toYaml({ name: asBlock("${X:-  d}", "-") })).toBe('name: "${X:-  d}"\n');
-  expect(toYaml({ name: asBlock("${X:-}\n", "") })).toBe('name: "${X:-}\\n"\n');
-  expect(toYaml({ name: asBlock("${X:-d}\n", "") })).toBe("name: |\n  ${X:-d}\n");
+test("a typed block whose default would change its indentation or leave it blank is written quoted", () => {
+  expect(toYaml({ name: asBlock("${X:-  d}", "-", true) })).toBe('name: "${X:-  d}"\n');
+  expect(toYaml({ name: asBlock("${X:-}\n", "", true) })).toBe('name: "${X:-}\\n"\n');
+  expect(toYaml({ name: asBlock("${X}\n b", "-", true) })).toBe('name: "${X}\\n b"\n');
+  expect(toYaml({ name: asBlock("${X:-a\nb}", "-", true) })).toBe('name: "${X:-a\\nb}"\n');
+  expect(toYaml({ name: asBlock("${X:-d}\n", "", true) })).toBe("name: |\n  ${X:-d}\n");
+});
+
+test("a block read from the file is written back as a block, whatever its defaults", () => {
+  const text = "name: |\n  ${X:-  a}\n    b\n";
+  expect(toYaml(load(text))).toBe(text);
 });
 
 test("a merge key under a placeholder key keeps the merged values as written", () => {
@@ -530,6 +537,24 @@ test("a merge key under a placeholder key keeps the merged values as written", (
 test("a tag whose content is not a value of that type is kept as written", () => {
   const text = "endpoints:\n  - path: /a\n    backends:\n      - fallback:\n          k: !!int 5.0\n";
   expect(toYaml(load(text))).toContain("          k: !!int 5.0\n");
+});
+
+test("a merge of a one-line flow map under a placeholder key is written as a mapping", () => {
+  const text = "request_headers: &d {X-A: ${V:-a}}\n${S}:\n  <<: *d\n  X-B: b\n";
+  expect(toYaml(load(text))).toBe("request_headers: {X-A: ${V:-a}}\n${S}:\n  X-A: ${V:-a}\n  X-B: b\n");
+});
+
+test("a list that contains itself under a placeholder key is refused at once", () => {
+  const result = loadYaml("endpoints:\n  - path: /a\n    backends:\n      - ${K}: &l [a, *l]\n");
+  expect(result.ok ? "opened" : result.errors[0]).toContain("an alias refers to the list it is inside");
+});
+
+test("aliases under a placeholder key count towards the million-value limit", () => {
+  let anchors = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n";
+  for (let i = 1; i <= 6; i++)
+    anchors += `a${i}: &a${i} [${Array.from({ length: 10 }, () => `*a${i - 1}`).join(", ")}]\n`;
+  const result = loadYaml(`\${K}:\n  x-anchors:\n${anchors.replace(/^/gm, "    ").trimEnd()}\n`);
+  expect(result.ok ? "opened" : result.errors[0]).toContain("more than a million values");
 });
 
 test("empty lists and maps are written inline", () => {

@@ -271,7 +271,7 @@ function blockHeader(text: string, lineStart: number, index: number, flowDepth: 
  */
 function scan(
   text: string,
-  onDollar: ((index: number, context: Context, state: State) => [string, number] | null) | null,
+  onDollar: ((index: number, context: Context, state: State, written: number) => [string, number] | null) | null,
   onToken: ((id: number, context: Context, at: { lineStart: number; index: number }) => string) | null,
 ): string {
   let out = "";
@@ -375,7 +375,7 @@ function scan(
 
     const context: Context = state.kind;
     if (ch === "$" && onDollar) {
-      const replaced = onDollar(i, context, state);
+      const replaced = onDollar(i, context, state, out.length);
       if (replaced) {
         out += replaced[0];
         i = replaced[1];
@@ -519,7 +519,14 @@ export function isPlainSafe(text: string): boolean {
 // Substitution, as axle does it (used to check that saving a file keeps its meaning)
 // ---------------------------------------------------------------------------------------------
 
-export type Interpolated = { ok: true; text: string } | { ok: false; error: string };
+export type Interpolated =
+  | {
+      ok: true;
+      text: string;
+      /** Where each variable's value was pasted in `text`, in order. */
+      pasted: { name: string; start: number }[];
+    }
+  | { ok: false; error: string };
 
 /** Mirrors `validate_plain_env_value`: values axle refuses to paste into an unquoted scalar. */
 function plainValueError(value: string): boolean {
@@ -562,13 +569,15 @@ function encodeEnvValue(value: string, state: State): string | null {
  */
 export function interpolate(source: string, lookup: (name: string) => string | undefined): Interpolated {
   let error: string | null = null;
+  const pasted: { name: string; start: number }[] = [];
   const text = scan(
     source,
-    (index, context, state) => {
+    (index, context, state, written) => {
       if (source[index + 1] === "$") return ["$", index + 2];
       if (source[index + 1] !== "{") return null;
       const span = placeholderAt(source, index, context);
       if (!span) return null;
+      pasted.push({ name: span.name, start: written });
       const value = lookup(span.name);
       if (value === undefined || value === "") {
         if (span.op === ":?") error ??= `environment variable '${span.name}' is not set`;
@@ -580,7 +589,7 @@ export function interpolate(source: string, lookup: (name: string) => string | u
     },
     null,
   );
-  return error === null ? { ok: true, text } : { ok: false, error };
+  return error === null ? { ok: true, text, pasted } : { ok: false, error };
 }
 
 export interface Use {

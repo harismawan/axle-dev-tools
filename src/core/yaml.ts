@@ -47,7 +47,7 @@ import {
   variableUses,
   verbatimToken,
 } from "./placeholder";
-import { asBlock, blockChomp, isBlock, isRaw, isRawFlow, raw, RESERVED, rawFlow, textOf } from "./raw";
+import { asBlock, blockChomp, isBlock, isRaw, isRawFlow, isTypedBlock, raw, RESERVED, rawFlow, textOf } from "./raw";
 import {
   isFloatLiteral,
   isNonFinite,
@@ -80,8 +80,15 @@ export type LoadResult =
       risks: Risk[];
       /** Internal: where the reader found constructs the detector must treat as risky. */
       structural?: string[];
+      /** Internal: fields the reader knows it writes in a different shape than the file. */
+      reshaped?: Path[];
     }
-  | { ok: false; errors: string[] };
+  | {
+      ok: false;
+      errors: string[];
+      /** Internal: where in the text a YAML syntax error is, when that is known. */
+      at?: number;
+    };
 
 /** The view of a child value, given the view of its parent. */
 function childView(parent: View | undefined, value: Json, key: string | number): View | undefined {
@@ -119,6 +126,8 @@ interface ReadContext {
   doc: Document;
   /** Places where the editor knows it cannot reproduce axle's reading for every value. */
   structural: Set<string>;
+  /** Fields written in a different shape than the file (see `noteMovedValue`). */
+  reshaped: Path[];
   /** The masked text the document was parsed from. */
   text: string;
   tokens: Token[];
@@ -287,7 +296,11 @@ function readKey(node: unknown, path: Path, context: ReadContext): { key: string
 function readMap(node: YAMLMap, target: View | undefined, path: Path, context: ReadContext): JsonObject {
   if (context.active.has(node)) throw new LoadError(`${formatPath(path)}: an alias refers to the block it is inside`);
   context.active.add(node);
-  const pairs = node.items.map(pair => ({ ...readKey(pair.key, path, context), value: pair.value as unknown }));
+  const pairs = node.items.map(pair => ({
+    ...readKey(pair.key, path, context),
+    value: pair.value as unknown,
+    node: pair,
+  }));
   const explicit = new Set(pairs.filter(pair => !pair.merge).map(pair => pair.key));
   if (pairs.some(pair => pair.merge) && pairs.some(pair => !pair.merge && hasPlaceholder(textOf(pair.key)))) {
     // Whether a merged key or the placeholder key wins depends on the variable's value.
@@ -303,10 +316,13 @@ function readMap(node: YAMLMap, target: View | undefined, path: Path, context: R
       // The field a placeholder key stands for is unknown, so every unquoted value under it is kept
       // exactly as written: axle types it by whatever field the key turns out to be.
       if (hasPlaceholder(textOf(pair.key))) {
+        noteMovedValue(pair.node, [...path, pair.key], context);
         out[pair.key] = readUnderDynamicKey(pair.value, [...path, pair.key], context);
         continue;
       }
-      out[pair.key] = read(pair.value, childView(target, out, pair.key), [...path, pair.key], context);
+      const child = childView(target, out, pair.key);
+      if (plainKind(child) === "any") noteMovedValue(pair.node, [...path, pair.key], context);
+      out[pair.key] = read(pair.value, child, [...path, pair.key], context);
       continue;
     }
     // `<<: *anchor` copies the anchor's keys in, without overriding keys written here.
@@ -354,6 +370,18 @@ function read(input: unknown, target: View | undefined, path: Path, context: Rea
   throw new LoadError(`${formatPath(path)}: this YAML construct is not supported by this editor`);
 }
 
+/**
+ * An unquoted placeholder written on the line after its key is written back on the key's line.
+ * Where axle reads YAML structure from the value (free-form JSON, or under a placeholder key), a
+ * variable set to `-` means a list on the next line but is rejected on the key's line.
+ */
+function noteMovedValue(pair: { key: unknown; value: unknown }, path: Path, context: ReadContext) {
+  const { key, value } = pair as { key: { range?: [number, number, number] }; value: unknown };
+  if (!isScalar(value) || value.type !== Scalar.PLAIN || value.tag || typeof value.value !== "string") return;
+  if (!hasPlaceholder(unmask(value.value, context.tokens)) || !key?.range || !value.range) return;
+  if (/[\n\r]/.test(context.text.slice(key.range[1], value.range[0]))) context.reshaped.push(path);
+}
+
 function hasAlias(node: unknown): boolean {
   if (isAlias(node)) return true;
   if (isSeq(node)) return node.items.some(hasAlias);
@@ -361,71 +389,78 @@ function hasAlias(node: unknown): boolean {
   return false;
 }
 
-/** A value under a key that is itself a placeholder: unquoted scalars are kept verbatim. */
 /** A value under a key that is itself a placeholder: every unquoted scalar below is kept verbatim. */
 function readUnderDynamicKey(input: unknown, path: Path, context: ReadContext): Json {
   const node = resolveAlias(input, path, context);
+  context.remaining -= 1;
+  if (context.remaining < 0) {
+    throw new LoadError("The file expands to more than a million values (check its anchors and aliases)");
+  }
   if (isScalar(node) && node.type === Scalar.PLAIN && !node.tag && typeof node.value === "string") {
     const logical = unmask(node.value, context.tokens);
     return isNullText(literalOf(logical)) ? null : raw(logical);
   }
   if (isSeq(node) && !(node.flow && hasUnquotedPlaceholder(node, context))) {
-    return node.items.map((item, index) => readUnderDynamicKey(item, [...path, index], context));
-  }
-  if (isMap(node) && !(node.flow && hasUnquotedPlaceholder(node, context))) {
-    if (context.active.has(node)) throw new LoadError(`${formatPath(path)}: an alias refers to the block it is inside`);
+    if (context.active.has(node)) throw new LoadError(`${formatPath(path)}: an alias refers to the list it is inside`);
     context.active.add(node);
-    const pairs = node.items.map(pair => ({ ...readKey(pair.key, path, context), value: pair.value as unknown }));
-    const explicit = new Set(pairs.filter(pair => !pair.merge).map(pair => pair.key));
-    const out: JsonObject = {};
-    for (const pair of pairs) {
-      if (!pair.merge) {
-        if (Object.hasOwn(out, pair.key)) {
-          throw new LoadError(`${formatPath(path)}: the key ${textOf(pair.key)} appears twice`);
-        }
-        out[pair.key] = readUnderDynamicKey(pair.value, [...path, pair.key], context);
-        continue;
-      }
-      // `<<: *anchor` copies the anchor's keys in, still keeping every value as written.
-      context.expanded += 1;
-      const merged = resolveAlias(pair.value, path, context);
-      const sources = isSeq(merged) ? merged.items.map(item => resolveAlias(item, path, context)) : [merged];
-      for (const source of sources) {
-        if (!isMap(source)) {
-          throw new LoadError(`${formatPath(path)}: a merge key (<<) must refer to a mapping or a list of mappings`);
-        }
-        for (const [key, value] of Object.entries(readUnderDynamicKey(source, path, context) as JsonObject)) {
-          if (!explicit.has(key) && !Object.hasOwn(out, key)) out[key] = value;
-        }
-      }
-    }
+    const items = node.items.map((item, index) => readUnderDynamicKey(item, [...path, index], context));
     context.active.delete(node);
-    return out;
+    return items;
   }
+  if (isMap(node) && !(node.flow && hasUnquotedPlaceholder(node, context))) return readDynamicMap(node, path, context);
   return read(node, undefined, path, context);
 }
 
-/** Variables that are a whole unquoted value somewhere inside free-form JSON (a backend's `fallback`). */
-function wholeValuePlaceholdersInFreeForm(doc: JsonObject): Set<string> {
-  const found = new Set<string>();
-  const visit = (value: Json, target: View | undefined, inside: boolean) => {
-    if (typeof value === "string") {
-      if (!inside || !isRaw(value)) return;
-      const spans = scanLogical(textOf(value));
-      if (spans.length === 1 && !spans[0]!.escape && spans[0]!.start === 0 && spans[0]!.end === textOf(value).length) {
-        found.add(spans[0]!.name);
-      }
-      return;
+/** A mapping under a placeholder key, merges included, with every unquoted value kept verbatim. */
+function readDynamicMap(node: YAMLMap, path: Path, context: ReadContext): JsonObject {
+  if (context.active.has(node)) throw new LoadError(`${formatPath(path)}: an alias refers to the block it is inside`);
+  context.active.add(node);
+  const pairs = node.items.map(pair => ({ ...readKey(pair.key, path, context), pair }));
+  const explicit = new Set(pairs.filter(item => !item.merge).map(item => item.key));
+  if (pairs.some(item => item.merge) && pairs.some(item => !item.merge && hasPlaceholder(textOf(item.key)))) {
+    // Whether a merged key or the placeholder key wins depends on the variable's value.
+    context.structural.add(pathKey(path));
+  }
+  const out: JsonObject = {};
+  for (const { key, merge, pair } of pairs) {
+    if (!merge) {
+      if (Object.hasOwn(out, key)) throw new LoadError(`${formatPath(path)}: the key ${textOf(key)} appears twice`);
+      noteMovedValue(pair, [...path, key], context);
+      out[key] = readUnderDynamicKey(pair.value, [...path, key], context);
+      continue;
     }
-    const free = inside || target?.kind === "any";
-    if (Array.isArray(value))
-      value.forEach((item, index) => visit(item, free ? undefined : childView(target, value, index), free));
+    // `<<: *anchor` copies the anchor's keys in, still keeping every value as written.
+    context.expanded += 1;
+    const merged = resolveAlias(pair.value, path, context);
+    const sources = isSeq(merged) ? merged.items.map(item => resolveAlias(item, path, context)) : [merged];
+    for (const source of sources) {
+      if (!isMap(source)) {
+        throw new LoadError(`${formatPath(path)}: a merge key (<<) must refer to a mapping or a list of mappings`);
+      }
+      for (const [mergedKey, value] of Object.entries(readDynamicMap(source, path, context))) {
+        if (!explicit.has(mergedKey) && !Object.hasOwn(out, mergedKey)) out[mergedKey] = value;
+      }
+    }
+  }
+  context.active.delete(node);
+  return out;
+}
+
+/** For each variable that appears in mapping keys, the text of those keys. */
+function keysByVariable(doc: Json): Map<string, string[]> {
+  const found = new Map<string, string[]>();
+  const visit = (value: Json) => {
+    if (Array.isArray(value)) value.forEach(visit);
     else if (isObject(value)) {
-      for (const [key, child] of Object.entries(value))
-        visit(child, free ? undefined : childView(target, value, key), free);
+      for (const [key, child] of Object.entries(value)) {
+        for (const span of scanLogical(textOf(key))) {
+          if (!span.escape) (found.get(span.name) ?? found.set(span.name, []).get(span.name)!).push(textOf(key));
+        }
+        visit(child);
+      }
     }
   };
-  visit(doc, rootView, false);
+  visit(doc);
   return found;
 }
 
@@ -478,8 +513,8 @@ function countComments(text: string): number {
 export function loadYaml(source: string): LoadResult {
   const result = readYaml(source, { literal: false });
   if (!result.ok) return result;
-  const { structural = [], ...rest } = result;
-  return { ...rest, risks: savingRisks(source, rest.doc, structural) };
+  const { structural = [], reshaped = [], ...rest } = result;
+  return { ...rest, risks: savingRisks(source, rest.doc, structural, {}, reshaped) };
 }
 
 /**
@@ -515,13 +550,18 @@ function readYaml(source: string, options: { literal: boolean }): LoadResult {
     const comments = options.literal ? 0 : countComments(masked.text);
     if (!doc) return { ok: true, doc: {}, comments, expanded: 0, risks: [] };
     if (doc.errors.length > 0) {
-      return { ok: false, errors: doc.errors.map(error => restore(error.message, masked.tokens)) };
+      return {
+        ok: false,
+        errors: doc.errors.map(error => restore(error.message, masked.tokens)),
+        at: doc.errors[0]!.pos[0],
+      };
     }
     if (doc.contents === null) return { ok: true, doc: {}, comments, expanded: 0, risks: [] };
 
     const context: ReadContext = {
       doc,
       structural: new Set(),
+      reshaped: [],
       text: masked.text,
       tokens: masked.tokens,
       errors: [],
@@ -543,6 +583,7 @@ function readYaml(source: string, options: { literal: boolean }): LoadResult {
       expanded: context.expanded,
       risks: [],
       structural: [...context.structural],
+      reshaped: context.reshaped,
     };
   } catch (error) {
     if (error instanceof LoadError) return { ok: false, errors: [error.message] };
@@ -627,17 +668,25 @@ function plain(text: string): Scalar {
  * value does to a block is what the checks on opening are for.)
  */
 function blockKeepsDefaults(text: string): boolean {
-  let substituted = "";
-  let last = 0;
-  for (const span of scanLogical(text)) {
-    substituted += text.slice(last, span.start) + (span.escape ? "$" : span.op === ":-" ? span.arg : "x");
-    last = span.end;
-  }
-  substituted += text.slice(last);
+  const spans = scanLogical(text);
+  // A placeholder that runs over lines is not one inside a block: axle reads it as text.
+  if (spans.some(span => text.slice(span.start, span.end).includes("\n"))) return false;
+  const substitute = (unset: string) => {
+    let out = "";
+    let last = 0;
+    for (const span of spans) {
+      out += text.slice(last, span.start) + (span.escape ? "$" : span.op === ":-" ? span.arg : unset);
+      last = span.end;
+    }
+    return out + text.slice(last);
+  };
   const indented = (value: string) => /^[ \t]/.test(value.split("\n").find(line => line !== "") ?? "");
   const visible = (value: string) =>
     /\S/.test(value) && value.split("\n").every(line => line === "" || /\S/.test(line));
-  return visible(text) && visible(substituted) && indented(text) === indented(substituted);
+  // A variable with no default may be unset (nothing pasted) or set to something.
+  return [substitute(""), substitute("x")].every(
+    substituted => visible(text) && visible(substituted) && indented(text) === indented(substituted),
+  );
 }
 
 /** Characters axle's YAML reader rejects when they appear literally; written as escapes. */
@@ -697,7 +746,10 @@ function toNode(value: Json, target: View | undefined, tokens: Token[]): Node {
       const text = textOf(value);
       // A block holds its text literally: characters axle rejects must be escaped, so they need
       // quotes; and a block with no visible content cannot keep its whitespace.
-      const blockSafe = hasPlaceholder(text) && !UNSAFE_LITERAL_TEST.test(text) && blockKeepsDefaults(text);
+      // A block read from the file is written back as it was (what a variable can do to it is
+      // checked when the file is opened); one typed into the form must also read as typed.
+      const blockSafe =
+        hasPlaceholder(text) && !UNSAFE_LITERAL_TEST.test(text) && (!isTypedBlock(value) || blockKeepsDefaults(text));
       return blockSafe ? plain(blockToken(text, blockChomp(value), tokens)) : quotedText(text, tokens);
     }
     if (isRawFlow(value) && isFlowSafe(textOf(value))) return plain(verbatimToken(textOf(value), tokens));
@@ -822,8 +874,6 @@ const PROBES: (string | undefined)[] = [
   " lead",
   "trail ",
   "a b",
-  // YAML punctuation that only means something on its own or at the start of a value.
-  "-",
   "a #b",
   "k: v",
   "*star",
@@ -861,6 +911,12 @@ interface Meaning {
   text: string;
   value: Json;
 }
+/** Text axle would refuse to read, with the variable pasted last before the YAML error, if any. */
+interface Refused {
+  refused: true;
+  culprit?: string;
+}
+type Reading_ = Meaning | Refused;
 
 /**
  * What axle would load once the variables are substituted. Without placeholders the editor reads
@@ -871,20 +927,27 @@ interface Meaning {
 function meaning(
   source: string,
   lookup: (name: string) => string | undefined,
-  cache?: Map<string, Meaning | null>,
-): Meaning | null {
+  cache?: Map<string, Meaning | number | null>,
+): Reading_ {
   const substituted = interpolate(source, lookup);
-  if (!substituted.ok) return null;
-  const known = cache?.get(substituted.text);
-  if (known !== undefined) return known;
-  const read = readYaml(substituted.text, { literal: true });
-  let result: Meaning | null = null;
-  if (read.ok) {
-    const value = sortKeys(prune(read.doc));
-    result = { text: JSON.stringify(value), value };
+  if (!substituted.ok) return { refused: true };
+  let known = cache?.get(substituted.text);
+  if (known === undefined) {
+    const read = readYaml(substituted.text, { literal: true });
+    if (read.ok) {
+      const value = sortKeys(prune(read.doc));
+      known = { text: JSON.stringify(value), value };
+    } else {
+      known = read.at ?? null;
+    }
+    cache?.set(substituted.text, known);
   }
-  cache?.set(substituted.text, result);
-  return result;
+  if (known !== null && typeof known === "object") return known;
+  // The variable pasted last before the error is the likeliest cause (a guess: it only decides
+  // how a group is split, never whether a variable is safe).
+  const at = known;
+  const before = at === null ? [] : substituted.pasted.filter(paste => paste.start <= at);
+  return { refused: true, culprit: before.at(-1)?.name };
 }
 
 /** Paths (in the documents being compared) where `a` and `b` differ, at most `limit` of them. */
@@ -952,6 +1015,7 @@ export function savingRisks(
   doc: JsonObject,
   structural: readonly string[] = [],
   limits: { ms?: number; checks?: number } = {},
+  reshaped: readonly Path[] = [],
 ): Risk[] {
   const names = variableNames(source);
   if (names.length === 0) return [];
@@ -975,12 +1039,9 @@ export function savingRisks(
   const index = new Map(names.map((name, position) => [name, position + 1]));
   const neutral = (name: string) => `v${index.get(name)}`;
   const uses = variableUses(source);
-  // A lone `-` only matters for an unquoted value that is a whole placeholder in free-form JSON
-  // (where axle reads it as YAML structure); anywhere else axle rejects it in both files. Probing
-  // it everywhere would make most groups unreadable and slow opening down for nothing.
-  const dashMatters = wholeValuePlaceholdersInFreeForm(doc);
   const keyBlocks = variablesInKeys(doc);
   const keyVariables = new Set(keyBlocks.keys());
+  const keyTexts = keysByVariable(doc);
   /** Groups of key variables in which no two share a block. */
   const keyLayers = (candidates: string[]): string[][] => {
     const layers: { names: string[]; blocks: Set<string> }[] = [];
@@ -1010,17 +1071,19 @@ export function savingRisks(
 
   interface Reading {
     readable: boolean;
+    /** When unreadable: the variable that probably made it so. */
+    culprit?: string;
     /** Each place where the two files differ, with what the two readings hold there. */
     paths: Path[];
     pairs: Map<string, string>;
   }
   // Groups that are split re-read the same text often; remember what each text means.
-  const cache = new Map<string, Meaning | null>();
+  const cache = new Map<string, Meaning | number | null>();
   const differ = (lookup: (name: string) => string | undefined): Reading => {
     const before = meaning(source, lookup, cache);
-    if (before === null) return { readable: false, paths: [], pairs: new Map() };
+    if ("refused" in before) return { readable: false, culprit: before.culprit, paths: [], pairs: new Map() };
     const after = meaning(output, lookup, cache);
-    if (after === null) return { readable: true, paths: [[]], pairs: new Map([["", "refused"]]) };
+    if ("refused" in after) return { readable: true, paths: [[]], pairs: new Map([["", "refused"]]) };
     const paths = differences(before.value, after.value);
     const pairs = new Map(
       paths.map(path => [
@@ -1037,6 +1100,8 @@ export function savingRisks(
     differ(neutral);
     const perProbe = performance.now() - readStarted;
     budget = Math.min(MAX_BUDGET_MS, Math.max(TIME_BUDGET_MS, perProbe * (PROBES.length + 1) * 3));
+    // Not even one reading per probe fits: give up now rather than after the budget.
+    if (perProbe * (PROBES.length + 1) > MAX_BUDGET_MS) finished = false;
   }
   // Places that already differ with every variable at its ordinary value. A probe is charged with
   // such a place only if it changes what the two readings hold there; otherwise the difference
@@ -1046,6 +1111,20 @@ export function savingRisks(
     reading.paths.filter(path => {
       const key = pathKey(path);
       return !baseline.pairs.has(key) || baseline.pairs.get(key) !== reading.pairs.get(key);
+    });
+
+  /** A lookup with `name` set to `probe` and every other variable ordinary. */
+  /** Whether setting `name` to `probe` (the others ordinary) leaves one of its keys empty or null. */
+  const emptiesKey = (name: string, probe: string | undefined) =>
+    (keyTexts.get(name) ?? []).some(key => {
+      let out = "";
+      let last = 0;
+      for (const span of scanLogical(key)) {
+        const own = span.op === ":-" && !probe ? span.arg : (probe ?? "");
+        out += key.slice(last, span.start) + (span.escape ? "$" : span.name === name ? own : neutral(span.name));
+        last = span.end;
+      }
+      return isNullText((out + key.slice(last)).trim());
     });
 
   const risky = new Set<string>();
@@ -1061,6 +1140,18 @@ export function savingRisks(
       if (found.length === 0) set.add(WHOLE_FILE);
       places.set(name, set);
     }
+  };
+
+  /** The variables among `among` whose placeholders the document holds at (or around) `paths`. */
+  const usedAt = (paths: Path[], among: Set<string>): Set<string> => {
+    const found = new Set<string>();
+    for (const path of paths) {
+      if (path.length === 0) return new Set();
+      for (const value of valuesAt(doc, path)) {
+        for (const span of scanLogical(textOf(value))) if (!span.escape && among.has(span.name)) found.add(span.name);
+      }
+    }
+    return found;
   };
 
   /**
@@ -1087,20 +1178,21 @@ export function savingRisks(
       changed.forEach(path => explained.add(pathKey(path)));
       return explained;
     }
-    // Split by alternate positions rather than in two runs: variables written next to each other
-    // (two placeholder keys in one block, say) are the ones most likely to interfere, and this
-    // separates them at the first split.
-    for (const key of check(
-      group.filter((_, position) => position % 2 === 0),
-      probe,
-    ))
-      explained.add(key);
-    for (const key of check(
-      group.filter((_, position) => position % 2 === 1),
-      probe,
-    ))
-      explained.add(key);
-    if (!result.readable) return explained;
+    // Split first into the members used at the places that differ and the rest: usually only a few
+    // members are at fault, and the rest is then cleared with one reading. Otherwise split by
+    // alternate positions: variables written next to each other (two placeholder keys in one
+    // block, say) are the ones most likely to interfere, and this separates them at once.
+    const suspects = result.readable
+      ? usedAt(changed, chosen)
+      : new Set(result.culprit !== undefined && chosen.has(result.culprit) ? [result.culprit] : []);
+    const halves =
+      suspects.size > 0 && suspects.size < group.length
+        ? [group.filter(name => suspects.has(name)), group.filter(name => !suspects.has(name))]
+        : [group.filter((_, position) => position % 2 === 0), group.filter((_, position) => position % 2 === 1)];
+    for (const half of halves) for (const key of check(half, probe)) explained.add(key);
+    // Out of time part-way, the halves were not all probed: what they left unexplained is not
+    // known to need the whole group (the whole-file warning covers it).
+    if (!result.readable || !finished) return explained;
     // Places that differ for the group but that no part of it explains: those variables differ
     // only together. Charge them to the whole group.
     const unexplained = changed.filter(path => !explained.has(pathKey(path)));
@@ -1112,20 +1204,48 @@ export function savingRisks(
     return explained;
   };
 
+  /**
+   * Look for more places that variables already found risky change. They are probed together, and
+   * each place that differs is charged to the variables written there; only when that does not
+   * work (the file is unreadable, or a place holds none of them) is each probed on its own.
+   */
+  const recheck = (known: string[], probe: string | undefined) => {
+    if (known.length === 0 || outOfTime()) return;
+    if (known.length > 1) {
+      const chosen = new Set(known);
+      const result = differ(name => (chosen.has(name) ? variant(probe, name) : neutral(name)));
+      if (result.readable) {
+        const changed = own(result);
+        const owners = changed.map(path => usedAt([path], chosen));
+        if (owners.every(names => names.size > 0)) {
+          changed.forEach((path, position) => record([...owners[position]!], [path]));
+          return;
+        }
+      }
+    }
+    for (const name of known) check([name], probe);
+  };
+
   // Every probe is tried for every variable, so all the places a variable changes are collected,
-  // not just the first. A variable already found risky is probed on its own: in a group it would
-  // make every later group differ and force the group to be split again.
-  for (const probe of PROBES) {
-    const candidates = names.filter(
-      name => !substitutionRefused(uses.get(name) ?? [], probe) && (probe !== "-" || dashMatters.has(name)),
-    );
+  // not just the first.
+  for (const probe of finished ? PROBES : []) {
+    const candidates = names.filter(name => !substitutionRefused(uses.get(name) ?? [], probe));
     if (probe === undefined || probe === "") {
       // All at once first. Unset or empty variables in keys of the same block can make those keys
       // equal and the file unreadable; then the key variables go in layers with at most one per
       // block, each layer together with every other variable, so variables that only differ when
       // unset together are still unset together.
-      const open = candidates.filter(name => !risky.has(name));
-      if (differ(name => (open.includes(name) ? probe : neutral(name))).readable) {
+      let open = candidates.filter(name => !risky.has(name));
+      let readable = differ(name => (open.includes(name) ? probe : neutral(name))).readable;
+      if (!readable) {
+        // Key variables that make the file unreadable on their own are probed on their own; they
+        // would make every group they are in unreadable.
+        const breakers = open.filter(name => emptiesKey(name, probe));
+        for (const name of breakers) check([name], probe);
+        open = open.filter(name => !breakers.includes(name));
+        readable = breakers.length > 0 && differ(name => (open.includes(name) ? probe : neutral(name))).readable;
+      }
+      if (readable) {
         check(open, probe);
       } else {
         const others = open.filter(name => !keyVariables.has(name));
@@ -1135,14 +1255,19 @@ export function savingRisks(
         check(others, probe);
         for (const layer of layers) check([...layer, ...others], probe);
       }
-      for (const name of candidates) if (risky.has(name)) check([name], probe);
+      recheck(
+        candidates.filter(name => risky.has(name)),
+        probe,
+      );
       continue;
     }
+    // Variables already found risky are left out of the group: they would make it differ.
+    const known = candidates.filter(name => risky.has(name));
     check(
       candidates.filter(name => !risky.has(name)),
       probe,
     );
-    for (const name of candidates) if (risky.has(name)) check([name], probe);
+    recheck(known, probe);
   }
   for (const name of names) if (!compared.has(name)) risky.add(name);
   // Out of time: a variable that passed the probes tried so far may still fail a later one.
@@ -1154,6 +1279,17 @@ export function savingRisks(
     }
   }
 
+  // Fields the reader knows it writes in a different shape.
+  for (const path of reshaped) {
+    const values = valuesAt(doc, path);
+    for (const value of values) {
+      for (const span of scanLogical(textOf(value))) {
+        if (span.escape || !names.includes(span.name)) continue;
+        risky.add(span.name);
+        (places.get(span.name) ?? places.set(span.name, new Set()).get(span.name)!).add(value);
+      }
+    }
+  }
   // Constructs the reader knows it cannot reproduce for every value.
   for (const key of structural) {
     for (const name of names) {
@@ -1171,6 +1307,8 @@ export function savingRisks(
     .filter(name => risky.has(name))
     .map(name => {
       const found = places.get(name) ?? new Set<string>();
-      return { name, values: found.has(WHOLE_FILE) ? [] : [...found] };
+      const values = [...found].filter(value => value !== WHOLE_FILE);
+      // Fields already pinned stay marked when the warning also covers the whole file.
+      return found.has(WHOLE_FILE) && values.length > 0 ? { name, values, wholeFile: true } : { name, values };
     });
 }

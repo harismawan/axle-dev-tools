@@ -41,8 +41,8 @@ test("text fields, quoted or not, never keep the editor's reserved characters", 
 });
 
 test("text typed into a block field reads back exactly as typed", () => {
-  expect(blockInput("a ${X}")).toBe(asBlock("a ${X}", "-"));
-  expect(blockInput("a ${X}\n")).toBe(asBlock("a ${X}\n", ""));
-  expect(blockInput("a ${X}\n\n")).toBe(asBlock("a ${X}\n\n", "+"));
-  expect(blockInput("a\r\nb ${X}")).toBe(asBlock("a\nb ${X}", "-"));
+  expect(blockInput("a ${X}")).toBe(asBlock("a ${X}", "-", true));
+  expect(blockInput("a ${X}\n")).toBe(asBlock("a ${X}\n", "", true));
+  expect(blockInput("a ${X}\n\n")).toBe(asBlock("a ${X}\n\n", "+", true));
+  expect(blockInput("a\r\nb ${X}")).toBe(asBlock("a\nb ${X}", "-", true));
 });

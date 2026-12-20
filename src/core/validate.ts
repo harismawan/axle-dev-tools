@@ -132,6 +132,14 @@ function checkRaw(text: string, target: View, error: Report) {
 
 /** Free-form JSON (a backend's `fallback`): anything goes, except values axle cannot load. */
 function checkFreeForm(value: Json, path: Path, out: Issue[]) {
+  if (typeof value === "string" && isRaw(value) && !isRawFlow(value) && !isPlainSafe(textOf(value))) {
+    const tag = /^!![a-z]+ /.exec(textOf(value));
+    const message = tag
+      ? `The YAML tag ${tag[0].trim()} does not fit this value, so axle rejects it. Remove the tag`
+      : "This value from the file can no longer be written as it was";
+    out.push({ path, message, severity: "error" });
+    return;
+  }
   if (typeof value === "string") {
     if (isRaw(value) && isNonFinite(textOf(value))) {
       out.push({ path, message: "Infinity and NaN are not accepted by axle", severity: "error" });

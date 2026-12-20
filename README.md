@@ -73,8 +73,8 @@ A few ways of writing a placeholder cannot be reproduced exactly, for example in
 several lines, or next to a YAML anchor. The editor finds these when it opens the file (it substitutes test
 values the way axle would and compares the result) and marks each field whose value would read differently. The
 mark stays until you edit the value, or click **Keep as shown** after checking it. When a difference cannot be
-pinned to one field, or a very large file could not be checked completely in time (a second and a half, longer for big files),
-the warning covers the whole file instead.
+pinned to one field, or a very large file could not be checked completely in time (a second and a half, up to six
+seconds for big files), a warning also covers the whole file; fields already found stay marked.
 
 ### What is checked, and what is not
 

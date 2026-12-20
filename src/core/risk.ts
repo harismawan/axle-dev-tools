@@ -16,6 +16,11 @@ export interface Risk {
   name: string;
   /** Values read from the file at the places that might be read differently once saved. */
   values: string[];
+  /**
+   * The variable may also change places that are not known (no values at all means the same).
+   * Fields in `values` are still marked.
+   */
+  wholeFile?: boolean;
 }
 
 /**
@@ -31,7 +36,7 @@ export function riskIssues(
   const byValue = new Map<string, string>();
   const whole: string[] = [];
   for (const risk of risks) {
-    if (risk.values.length === 0) whole.push(risk.name);
+    if (risk.values.length === 0 || risk.wholeFile) whole.push(risk.name);
     for (const value of risk.values) if (!byValue.has(value) && !accepted.has(value)) byValue.set(value, risk.name);
   }
 

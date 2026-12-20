@@ -40,5 +40,5 @@ export function textInput(typed: string, unquoted: boolean): string {
 export function blockInput(typed: string): string {
   const text = stripReserved(typed).replace(/\r\n?/g, "\n");
   const trailing = /\n*$/.exec(text)![0].length;
-  return asBlock(text, trailing === 0 ? "-" : trailing === 1 ? "" : "+");
+  return asBlock(text, trailing === 0 ? "-" : trailing === 1 ? "" : "+", true);
 }
