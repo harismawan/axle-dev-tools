@@ -59,6 +59,8 @@ import type { View } from "./schema";
 import { accepts, branchFor, propView, rootView, view } from "./schema";
 import type { Json, JsonObject, Path } from "./types";
 import { deepEqual, formatPath, isObject } from "./types";
+import type { Risk } from "./risk";
+import { valuesMentioning } from "./risk";
 import { kindName } from "./validate";
 
 export type LoadResult =
@@ -70,10 +72,10 @@ export type LoadResult =
       /** Aliases and merge keys in the file. They are written out in full. */
       expanded: number;
       /**
-       * Places where saving could change what axle loads for some value of an environment
-       * variable (the editor cannot represent that placeholder exactly). Empty when it is safe.
+       * Variables whose placeholder the editor cannot write back exactly, so that saving could
+       * change what axle loads for some value of the variable. Empty when saving is safe.
        */
-      risks: string[];
+      risks: Risk[];
     }
   | { ok: false; errors: string[] };
 
@@ -672,14 +674,14 @@ function meaning(source: string, lookup: (name: string) => string | undefined): 
  * All variables get the same probe at once; only when that shows a difference is the set of
  * variables split in halves to find which ones cause it, so a large file stays fast.
  */
-export function savingRisks(source: string, doc: JsonObject): string[] {
+export function savingRisks(source: string, doc: JsonObject): Risk[] {
   const names = variableNames(source);
   if (names.length === 0) return [];
   let output: string;
   try {
     output = toYaml(doc);
   } catch {
-    return ["(the file could not be written back)"];
+    return names.map(name => ({ name, values: [] }));
   }
   // A probe given to `chosen`; every other variable is set to a neutral value.
   const differs = (probe: string | undefined, chosen: ReadonlySet<string> | null) => {
@@ -704,5 +706,5 @@ export function savingRisks(source: string, doc: JsonObject): string[] {
     // The difference only shows when several variables change together.
     if (risky.size === before) names.forEach(name => risky.add(name));
   }
-  return names.filter(name => risky.has(name));
+  return names.filter(name => risky.has(name)).map(name => ({ name, values: valuesMentioning(doc, name) }));
 }

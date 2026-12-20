@@ -31,13 +31,22 @@ export function showJson(value: Json, indent?: number): string {
 }
 
 function Problems({ path }: { path: Path }) {
-  const issues = issuesAt(useEditor(), path);
+  const editor = useEditor();
+  const issues = issuesAt(editor, path);
   if (issues.length === 0) return null;
   return (
     <ul className="problems">
       {issues.map((issue, index) => (
         <li key={index} className={issue.severity}>
           {issue.message}
+          {issue.accept !== undefined && (
+            <>
+              {" "}
+              <button type="button" className="mini" onClick={() => editor.accept(issue.accept!)}>
+                Keep as shown
+              </button>
+            </>
+          )}
         </li>
       ))}
     </ul>

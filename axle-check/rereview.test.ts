@@ -2,8 +2,8 @@
 //
 // For each input, under each environment, one of two things must hold:
 // - axle loads the same config from the editor's output as from the input, or
-// - the editor said so when the file was opened (`risks` names the variable), so the user is
-//   warned before saving.
+// - the editor warns about it (`risks` names the variable, and the field holding the value is
+//   flagged until it is edited), so the user knows before saving.
 // Silently changing the meaning is the only failure.
 
 import { beforeAll, expect, test } from "bun:test";

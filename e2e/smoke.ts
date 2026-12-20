@@ -423,8 +423,33 @@ try {
   await clickButton("Reset", field(["server", "upstream_tcp_keepalive"]));
   check(!(await yaml()).includes("upstream_tcp_keepalive"), "Reset removes it again");
 
+  step = "a placeholder that cannot be kept exactly";
+  // There are unsaved changes; agree to discard them.
+  await view.evaluate("window.__answer = true");
+  await uploadFile(
+    "folded.yaml",
+    'name: "edge\n  ${SUFFIX}\n  gateway"\nendpoints:\n  - path: /a\n    backends:\n      - hosts: ["http://h:1"]\n',
+  );
+  check((await text(".notice.error")).includes("Saving may change what axle loads"), "the file is flagged when opened");
+  check((await text(".tabs .badge.warning")) === "1", "one warning");
+  await clickButton("Show it", ".notice.error");
+  check(
+    (await text(field(["name"], ".problems"))).includes("cannot keep exactly"),
+    "the warning sits on the field that holds the value",
+  );
+  await fill(field(["name"], "input"), "edge ${SUFFIX} gw");
+  check((await count(".notice.error")) === 0, "editing the value clears the warning");
+  check((await count(".tabs .badge")) === 0, "and the count");
+  await clickButton("Undo", ".topbar");
+  check((await count(".notice.error")) === 1, "undo brings the original value, and its warning, back");
+  await clickButton("Keep as shown", field(["name"]));
+  check((await count(".notice.error")) === 0, "keeping it as shown clears the warning");
+  check((await yaml()).startsWith('name: "edge ${SUFFIX} gateway"'), "without changing the value");
+  await fill(field(["name"], "input"), "edited");
+
   step = "unsaved changes are not discarded without asking";
   check((await count(".dot")) === 1, "there are unsaved changes");
+  const promptsBefore = Number(await view.evaluate("window.__confirms.length"));
   await view.evaluate("window.__answer = false");
   const { root: doc } = (await view.cdp("DOM.getDocument")) as { root: { nodeId: number } };
   const { nodeId: picker } = (await view.cdp("DOM.querySelector", {
@@ -435,10 +460,10 @@ try {
   };
   await Bun.write(join(work, "other.yaml"), "name: other\n");
   await view.cdp("DOM.setFileInputFiles", { nodeId: picker, files: [join(work, "other.yaml")] });
-  await waitFor("window.__confirms.length === 1", "the discard prompt");
+  await waitFor(`window.__confirms.length === ${promptsBefore + 1}`, "the discard prompt");
   await settle();
-  check((await text(".file")).startsWith("three.yaml"), "answering no keeps the current file");
-  check((await yaml()).includes("ratio: 1.0"), "and its changes");
+  check((await text(".file")).startsWith("folded.yaml"), "answering no keeps the current file");
+  check((await yaml()).startsWith('name: "edited"'), "and its contents");
 
   step = "page errors";
   check(pageErrors.length === 0, `the page logged errors:\n${pageErrors.join("\n")}`);

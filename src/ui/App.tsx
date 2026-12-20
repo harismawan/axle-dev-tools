@@ -8,6 +8,8 @@ import { sections } from "../core/layout";
 import { propView, rootView } from "../core/schema";
 import type { Json, JsonObject, Path } from "../core/types";
 import { formatPath, isObject, pathKey } from "../core/types";
+import type { Risk } from "../core/risk";
+import { riskIssues } from "../core/risk";
 import { validate } from "../core/validate";
 import { loadYaml, toYaml } from "../core/yaml";
 import type { Editor, Reveal } from "./context";
@@ -24,13 +26,15 @@ interface Loaded {
   comments: number;
   /** Anchors, aliases, and merge keys in the opened file (written out in full). */
   expanded: number;
-  /** Variables whose placeholder the editor cannot keep exactly (see `savingRisks`). */
-  risks: string[];
+  /** Placeholders the editor cannot write back exactly (see `savingRisks`). */
+  risks: Risk[];
   /** Bumped for every file opened, so form state from the previous file is dropped. */
   session: number;
 }
 
 type Tab = "yaml" | "problems" | "env";
+
+const NO_RISKS: Risk[] = [];
 
 function sectionOf(path: Path): Section | undefined {
   return sections.find(section => section.fields.includes(String(path[0])));
@@ -50,7 +54,11 @@ export function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
 
-  const issues = useMemo(() => indexIssues(validate(doc)), [doc]);
+  const risks = loaded?.risks ?? NO_RISKS;
+  const [accepted, setAccepted] = useState<ReadonlySet<string>>(() => new Set());
+  // Re-checked on every edit: a field stops being flagged once its value is changed.
+  const riskWarnings = useMemo(() => riskIssues(doc, risks, accepted), [doc, risks, accepted]);
+  const issues = useMemo(() => indexIssues([...riskWarnings, ...validate(doc)]), [doc, riskWarnings]);
   const yaml = useMemo(() => toYaml(doc), [doc]);
   const envVars = useMemo(() => collectEnvVars(doc), [doc]);
   const dirty = loaded !== null && yaml !== savedYaml;
@@ -65,6 +73,7 @@ export function App() {
       reveal,
       set: (path: Path, value: Json | undefined) => history.edit(current => setIn(current, path, value), pathKey(path)),
       replace: (path: Path, value: Json | undefined) => history.edit(current => setIn(current, path, value)),
+      accept: (value: string) => setAccepted(previous => new Set([...previous, value])),
       apply: edit => history.edit(edit),
     }),
     // `history.edit` only dispatches; it does not change between renders in any way that matters.
@@ -72,8 +81,9 @@ export function App() {
     [doc, history.epoch, issues, reveal],
   );
 
-  const start = (name: string, next: JsonObject, comments = 0, expanded = 0, risks: string[] = []) => {
+  const start = (name: string, next: JsonObject, comments = 0, expanded = 0, risks: Risk[] = []) => {
     history.reset(next);
+    setAccepted(new Set());
     setSavedYaml(toYaml(next));
     setLoaded(previous => ({ name, comments, expanded, risks, session: (previous?.session ?? 0) + 1 }));
     setLoadErrors(null);
@@ -326,22 +336,18 @@ export function App() {
 
         <main className="main" ref={mainRef}>
           {loadErrorBox}
-          {loaded.risks.length > 0 && (
+          {riskWarnings.length > 0 && (
             <div className="notice error" role="alert">
               <strong>Saving may change what axle loads.</strong>
               <p>
-                {loaded.name} uses{" "}
-                {loaded.risks.map((name, index) => (
-                  <span key={name}>
-                    {index > 0 && ", "}
-                    <code>{`\${${name}}`}</code>
-                  </span>
-                ))}{" "}
-                in a way this editor cannot write back exactly (for example inside a multi-line quoted text, or next to
-                a YAML anchor). For some values of {loaded.risks.length === 1 ? "that variable" : "those variables"}{" "}
-                axle would read the saved file differently. Edit those lines by hand, or check the result with{" "}
-                <code>axle check</code> using the values you deploy with.
+                {riskWarnings.length === 1 ? "One value" : `${riskWarnings.length} values`} from {loaded.name} use a
+                placeholder in a way this editor cannot write back exactly (for example inside multi-line quoted text,
+                or next to a YAML anchor), so for some values of the variable axle would read the saved file
+                differently. Each one is marked in the form: edit it, or keep it as shown.
               </p>
+              <button type="button" className="mini" onClick={() => jumpTo(riskWarnings[0]!.path)}>
+                Show {riskWarnings.length === 1 ? "it" : "the first"}
+              </button>
             </div>
           )}
           {(loaded.comments > 0 || loaded.expanded > 0) && (

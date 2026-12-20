@@ -420,7 +420,7 @@ test("a file whose placeholders cannot be kept exactly says so when opened", () 
   const risky = loadYaml(
     'name: "a\n  ${X}\n  c"\nendpoints:\n  - path: /a\n    backends:\n      - hosts: [http://h:1]\n',
   );
-  expect(risky.ok && risky.risks).toEqual(["X"]);
+  expect(risky.ok && risky.risks).toEqual([{ name: "X", values: ["a ${X} c"] }]);
   const safe = loadYaml('name: "${X}"\nauth:\n  jwt:\n    secret: |-\n      ${S}\nserver: {listen: ${L:-0.0.0.0:9}}\n');
   expect(safe.ok && safe.risks).toEqual([]);
 });

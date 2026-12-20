@@ -14,6 +14,8 @@ export interface Issue {
   path: Path;
   message: string;
   severity: "error" | "warning";
+  /** For a "saving may change this value" warning: the value, so it can be accepted as shown. */
+  accept?: string;
 }
 
 const EXPECTED: Record<Kind, string> = {

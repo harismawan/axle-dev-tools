@@ -69,6 +69,11 @@ The editor keeps each placeholder quoted or unquoted the way the opened file had
 An unquoted placeholder cannot have spaces at its ends or YAML punctuation outside the `${...}`; the editor
 reports that as a problem instead of quoting it behind your back.
 
+A few ways of writing a placeholder cannot be reproduced exactly, for example inside quoted text that runs over
+several lines, or next to a YAML anchor. The editor finds these when it opens the file (it substitutes test
+values the way axle would and compares the result) and marks each such field. The mark stays until you edit the
+value, or click **Keep as shown** after checking it.
+
 ### What is checked, and what is not
 
 The editor checks each field on its own: types, allowed values, number ranges, durations (valid, not zero where
