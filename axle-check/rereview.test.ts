@@ -426,3 +426,54 @@ test("a block inside free-form JSON is not offered for editing as JSON", () => {
   expect(toJsonText(fallback)).not.toMatch(/[\uE000-\uE004]|"cdown/);
   expect(toJsonText(fallback)).toContain('"down in ${REGION}\\n"');
 });
+
+// --- Eighth review ------------------------------------------------------------------------------
+
+test("eighth-review cases are flagged, refused, shown as errors, or kept exactly", () => {
+  const cases: [string, string, Record<string, string>][] = [
+    [
+      "unset pair naming two keys of one block, beside a breaker",
+      "response_headers:\n  ${HDR}: v\n  X-${NET:-n}: a\n  Y-${MASK:-m}: b\nserver:\n  trusted_proxies: [\n    127.0.0.1/32,\n    ${NET}${MASK}\n  ]\n" +
+        BASE,
+      { HDR: "X-H" },
+    ],
+    [
+      "free-form version",
+      "response_headers:\n  ${HDR}: v\n" + FB + "          x-${A}: 1\n          y-${D}: 2\n" + PAIR,
+      { HDR: "X-H" },
+    ],
+  ];
+  const silent: string[] = [];
+  for (const [label, input, env] of cases) {
+    const loaded = loadYaml(input);
+    if (!loaded.ok) continue;
+    const before = axleLoad(dump, input, env);
+    const after = axleLoad(dump, toYaml(loaded.doc), env);
+    const same =
+      before.ok === after.ok && JSON.stringify(before.ok && before.config) === JSON.stringify(after.ok && after.config);
+    const shown =
+      riskIssues(loaded.doc, loaded.risks).length +
+      validate(loaded.doc).filter(issue => issue.severity === "error").length;
+    if (!same && shown === 0) silent.push(label);
+  }
+  expect(silent).toEqual([]);
+});
+
+test("an unquoted placeholder key in free-form JSON is not offered for editing as JSON", () => {
+  const loaded = loadYaml(FB + "          ${K}: 1\n          code: 503\n");
+  if (!loaded.ok) throw new Error("not opened");
+  const fallback = loaded.doc.endpoints![0].backends[0].fallback;
+  expect(hasRawPlaceholder(fallback)).toBe(true);
+  expect(toJsonText(fallback)).toBe('{\n  "${K}": 1,\n  "code": 503\n}');
+});
+
+test("a whole-key placeholder that is unset makes axle refuse the file, so it need not be probed unset", () => {
+  for (const input of [
+    "response_headers:\n  ${H}: v\n" + BASE,
+    "response_headers:\n  ${H:-}: v\n" + BASE,
+    FB + "          ${H}  : v\n",
+  ]) {
+    expect(axleLoad(dump, input, {}).ok).toBe(false);
+    expect(axleLoad(dump, input, { H: "" }).ok).toBe(false);
+  }
+});

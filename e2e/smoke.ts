@@ -459,7 +459,42 @@ try {
   await view.press("Backspace");
   await settle();
   check((await yaml()).startsWith("name: |-\n  ${X:-  dev}\n"), "typing the original back keeps the original block");
-  await fill(field(["name"], "textarea"), "edited");
+  await fill(field(["name"], "textarea"), "${X:-  dev}x");
+  await clickButton("Undo", ".topbar");
+  await clickButton("Redo", ".topbar");
+  await fill(field(["name"], "textarea"), "${X:-  dev}");
+  check((await yaml()).startsWith("name: |-\n  ${X:-  dev}\n"), "and still after undo and redo");
+  await fill(field(["name"], "textarea"), "x");
+  await view.press("Backspace");
+  await settle();
+  await view.type("${X:-  dev}");
+  await settle();
+  check((await yaml()).startsWith("name: |-\n  ${X:-  dev}\n"), "and after clearing the field");
+
+  step = "a placeholder header name from the file";
+  await clickButton("Headers & forwarding", ".sidebar");
+  await uploadFile(
+    "header.yaml",
+    'response_headers:\n  X-${K}: v\nendpoints:\n  - path: /a\n    backends:\n      - hosts: ["http://h:1"]\n',
+  );
+  await clickButton("Headers & forwarding", ".sidebar");
+  const headerName = field(["response_headers"], ".rows input:first-child");
+  check(
+    (await view.evaluate(`document.querySelector(${js(headerName)}).value`)) === "X-${K}",
+    "the name is shown as written, with no marker",
+  );
+  await fill(headerName, "X-${K}y");
+  await view.press("Backspace");
+  await view.press("Tab");
+  await settle();
+  check((await yaml()).startsWith("response_headers:\n  X-${K}: "), "retyping the name keeps it unquoted");
+  await fill(headerName, "Y-${K}");
+  await view.press("Tab");
+  await settle();
+  check((await yaml()).startsWith("response_headers:\n  Y-${K}: "), "a renamed placeholder name stays unquoted");
+  await fill(headerName, "edited");
+  await view.press("Tab");
+  await settle();
 
   step = "unsaved changes are not discarded without asking";
   check((await count(".dot")) === 1, "there are unsaved changes");
@@ -476,8 +511,8 @@ try {
   await view.cdp("DOM.setFileInputFiles", { nodeId: picker, files: [join(work, "other.yaml")] });
   await waitFor(`window.__confirms.length === ${promptsBefore + 1}`, "the discard prompt");
   await settle();
-  check((await text(".file")).startsWith("block.yaml"), "answering no keeps the current file");
-  check((await yaml()).startsWith('name: "edited"'), "and its contents");
+  check((await text(".file")).startsWith("header.yaml"), "answering no keeps the current file");
+  check((await yaml()).startsWith("response_headers:\n  edited: "), "and its contents");
 
   step = "page errors";
   check(pageErrors.length === 0, `the page logged errors:\n${pageErrors.join("\n")}`);

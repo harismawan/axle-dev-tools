@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { formatBytes, isByteField, parseByteInput } from "../core/bytes";
 import { blockInput, booleanInput, numberInput, textInput } from "../core/input";
 import { hasPlaceholder } from "../core/placeholder";
-import { blockChomp, isBlock, isRaw, isRawFlow, isTypedBlock, textOf } from "../core/raw";
+import { blockChomp, isBlock, isRaw, isRawFlow, isTypedBlock, stripReserved, textOf } from "../core/raw";
 import type { View } from "../core/schema";
 import type { Json } from "../core/types";
 import { useEditor } from "./context";
@@ -60,14 +60,14 @@ function StringControl({ target, value, required, onChange, ariaLabel }: ScalarP
   const emptyIsDistinct =
     typeof target.default === "string" && target.default !== "" && target.format !== "axle-duration";
   const block = typeof value === "string" && isBlock(value) ? blockChomp(value) : null;
-  // The block as the file had it, so that typing its text back keeps it exactly as it was.
-  const { epoch } = useEditor();
-  const fromFile = useRef<{ epoch: number; value: string } | null>(null);
-  if (typeof value === "string" && isBlock(value) && !isTypedBlock(value)) fromFile.current = { epoch, value };
+  // The block as the file had it, so that typing its text back keeps it exactly as it was (after
+  // undo, redo, or clearing the field too). The control is created afresh for each opened file.
+  const fromFile = useRef<string | null>(null);
+  if (typeof value === "string" && isBlock(value) && !isTypedBlock(value)) fromFile.current = value;
   const commit = (typed: string, asUnquoted = unquoted) => {
     let next = block !== null ? blockInput(typed) : textInput(typed, asUnquoted);
-    const original = fromFile.current?.epoch === epoch ? fromFile.current.value : null;
-    if (block !== null && original !== null && textOf(next) === textOf(original)) next = original;
+    const original = fromFile.current;
+    if (original !== null && stripReserved(typed).replace(/\r\n?/g, "\n") === textOf(original)) next = original;
     onChange(textOf(next) === "" && !required && !emptyIsDistinct ? undefined : next);
   };
   const suggestions = target.examples.filter(example => typeof example === "string");

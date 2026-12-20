@@ -159,6 +159,31 @@ test("a placeholder value on the next line under a header name is not marked", (
   expect(risks).toEqual([]);
 });
 
+test("a pair naming two keys of one block is unset together when another key breaks the file", () => {
+  const { risks } = open(
+    "response_headers:\n  ${HDR}: v\n  X-${NET:-n}: a\n  Y-${MASK:-m}: b\nserver:\n  trusted_proxies: [\n    127.0.0.1/32,\n    ${NET}${MASK}\n  ]\n" +
+      BASE,
+  );
+  expect(risks.map(risk => risk.name).sort()).toEqual(["MASK", "NET"]);
+  // The same with a key that only collides with another when unset.
+  const collides = open(
+    "response_headers:\n  ${HDR:-}x: v\n  X-${NET:-n}: a\n  Y-${MASK:-m}: b\n  x: c\nserver:\n  trusted_proxies: [\n    127.0.0.1/32,\n    ${NET}${MASK}\n  ]\n" +
+      BASE,
+  );
+  expect(collides.risks.map(risk => risk.name).sort()).toEqual(["MASK", "NET"]);
+});
+
+test("many header names that are bare placeholders open quickly and clean", () => {
+  // One per endpoint: unset, each makes axle refuse the file, so groups of them would never read.
+  const endpoints = Array.from(
+    { length: 200 },
+    (_, i) =>
+      `  - path: /e${i}\n    response_headers:\n      \${H${i}}: v\n    backends:\n      - hosts: [http://h:1]\n`,
+  ).join("");
+  const { risks } = open(`endpoints:\n${endpoints}`);
+  expect(risks).toEqual([]);
+});
+
 test("stopped early, places already found stay marked beside the whole-file warning", () => {
   const text = `name: &n "p \${ENV}"\n${BASE}        group: &g "q \${ENV}"\n        url_pattern: "\${OTHER}"\n`;
   const loaded = loadYaml(text);

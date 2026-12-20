@@ -465,6 +465,26 @@ function readDynamicMap(node: YAMLMap, path: Path, context: ReadContext): JsonOb
   return out;
 }
 
+/** Variables written as a whole unquoted key with no default, or an empty one (`${H}`, `${H:-}`). */
+function wholeKeyPlaceholders(doc: Json): Set<string> {
+  const found = new Set<string>();
+  const visit = (value: Json) => {
+    if (Array.isArray(value)) value.forEach(visit);
+    else if (isObject(value)) {
+      for (const [key, child] of Object.entries(value)) {
+        const text = textOf(key);
+        const spans = isRaw(key) ? scanLogical(text.trim()) : [];
+        const span = spans[0];
+        const whole = spans.length === 1 && span && !span.escape && span.start === 0 && span.end === text.trim().length;
+        if (whole && (span.op === null || (span.op === ":-" && span.arg.trim() === ""))) found.add(span.name);
+        visit(child);
+      }
+    }
+  };
+  visit(doc);
+  return found;
+}
+
 /** For each variable that appears in mapping keys, the blocks (by path) whose keys use it. */
 function variablesInKeys(doc: Json): Map<string, Set<string>> {
   const found = new Map<string, Set<string>>();
@@ -819,7 +839,8 @@ export function hasRawPlaceholder(value: Json): boolean {
   if (typeof value === "string" && isBlock(value)) return true;
   if (typeof value === "string") return isRaw(value) && jsonNumber(literalOf(textOf(value))) === undefined;
   if (Array.isArray(value)) return value.some(hasRawPlaceholder);
-  return isObject(value) && Object.values(value).some(hasRawPlaceholder);
+  // An unquoted key (`${K}: 1`) cannot be written in JSON: quoting it would keep spaces axle trims.
+  return isObject(value) && Object.entries(value).some(([key, child]) => isRaw(key) || hasRawPlaceholder(child));
 }
 
 /** Pretty-printed JSON. Numbers kept verbatim (`1.0`, integers beyond 2^53) are printed as numbers. */
@@ -836,7 +857,7 @@ export function toJsonText(value: Json, indent = ""): string {
   }
   const entries = Object.entries(value);
   if (entries.length === 0) return "{}";
-  return `{\n${entries.map(([key, child]) => `${inner}${JSON.stringify(key)}: ${toJsonText(child, inner)}`).join(",\n")}\n${indent}}`;
+  return `{\n${entries.map(([key, child]) => `${inner}${JSON.stringify(textOf(key))}: ${toJsonText(child, inner)}`).join(",\n")}\n${indent}}`;
 }
 
 /** Parse JSON text, keeping numbers a JavaScript number would change. Throws on invalid JSON. */
@@ -1051,6 +1072,10 @@ export function savingRisks(
   const uses = variableUses(source);
   const keyBlocks = variablesInKeys(doc);
   const keyVariables = new Set(keyBlocks.keys());
+  // A variable that is a whole unquoted key with nothing to fall back on (`${H}: v`): unset or
+  // empty, the key is empty and axle refuses the file, whatever the other variables are. Those
+  // probes can be skipped; they would only make every group unreadable.
+  const wholeKeyVariables = wholeKeyPlaceholders(doc);
   /** Groups of key variables in which no two share a block. */
   const keyLayers = (candidates: string[]): string[][] => {
     const layers: { names: string[]; blocks: Set<string> }[] = [];
@@ -1126,22 +1151,31 @@ export function savingRisks(
    * The variables in `group` that make the file unreadable on their own with `probe`, found by
    * splitting the group while it stays unreadable. The variable pasted last before the YAML error
    * is split off first, so a single culprit costs a few readings. A group that is unreadable only
-   * through two members together yields neither.
+   * through two members together yields neither. Gives up (and finds none) after `limit` readings.
    */
-  const breakers = (group: string[], probe: string | undefined, reading?: Reading): string[] => {
-    if (group.length === 0 || outOfTime()) return [];
-    const chosen = new Set(group);
-    const result = reading ?? differ(name => (chosen.has(name) ? probe : neutral(name)));
-    if (result.readable) return [];
-    if (group.length === 1) return group;
-    const culprit = result.culprit !== undefined && chosen.has(result.culprit) ? result.culprit : undefined;
-    const halves =
-      culprit !== undefined
-        ? [[culprit], group.filter(name => name !== culprit)]
-        : [group.filter((_, position) => position % 2 === 0), group.filter((_, position) => position % 2 === 1)];
-    return halves.flatMap(half => breakers(half, probe));
+  const breakers = (group: string[], probe: string | undefined, reading?: Reading, limit = Infinity): string[] => {
+    const found: string[] = [];
+    let readings = 0;
+    const search = (part: string[], known?: Reading): boolean => {
+      if (part.length === 0) return true;
+      if (outOfTime() || (readings += known ? 0 : 1) > limit) return false;
+      const chosen = new Set(part);
+      const result = known ?? differ(name => (chosen.has(name) ? probe : neutral(name)));
+      if (result.readable) return true;
+      if (part.length === 1) {
+        found.push(part[0]!);
+        return true;
+      }
+      const culprit = result.culprit !== undefined && chosen.has(result.culprit) ? result.culprit : undefined;
+      const halves =
+        culprit !== undefined
+          ? [[culprit], part.filter(name => name !== culprit)]
+          : [part.filter((_, position) => position % 2 === 0), part.filter((_, position) => position % 2 === 1)];
+      return halves.every(half => search(half));
+    };
+    // Cut short: report none, so the caller falls back to splitting the group another way.
+    return search(group, reading) ? found : [];
   };
-
   const risky = new Set<string>();
   const compared = new Set<string>();
   const places = new Map<string, Set<string>>();
@@ -1244,7 +1278,11 @@ export function savingRisks(
   // Every probe is tried for every variable, so all the places a variable changes are collected,
   // not just the first.
   for (const probe of finished ? PROBES : []) {
-    const candidates = names.filter(name => !substitutionRefused(uses.get(name) ?? [], probe));
+    const candidates = names.filter(
+      name =>
+        !substitutionRefused(uses.get(name) ?? [], probe) &&
+        !((probe === undefined || probe === "") && wholeKeyVariables.has(name)),
+    );
     if (probe === undefined || probe === "") {
       // All at once first. Unset or empty variables in keys of the same block can make those keys
       // equal and the file unreadable; then the key variables go in layers with at most one per
@@ -1253,9 +1291,24 @@ export function savingRisks(
       // that break the file on their own (an empty key, a key that collides with a written one, a
       // default that is not valid YAML); they are left out of it, since axle refuses the file with
       // them unset anyway.
-      const open = candidates.filter(name => !risky.has(name));
+      let open = candidates.filter(name => !risky.has(name));
       const lookupFor = (group: string[]) => (name: string) => (group.includes(name) ? probe : neutral(name));
-      if (differ(lookupFor(open)).readable) {
+      let all = differ(lookupFor(open));
+      if (!all.readable && open.some(name => keyVariables.has(name))) {
+        // A few key variables may break the file on their own; without them, try all at once
+        // again before splitting key variables of one block apart. The search is cut short (it
+        // costs readings per variable) when it does not narrow things down quickly.
+        const broken = breakers(open, probe, all, Math.max(8, Math.ceil(open.length / 8)));
+        if (broken.length > 0 && broken.length < open.length) {
+          const rest = open.filter(name => !broken.includes(name));
+          const retried = differ(lookupFor(rest));
+          if (retried.readable) {
+            open = rest;
+            all = retried;
+          }
+        }
+      }
+      if (all.readable) {
         check(open, probe);
       } else {
         const others = open.filter(name => !keyVariables.has(name));

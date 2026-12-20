@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { insertItem, moveItem, removeItem } from "../core/edit";
 import { numberInput, textInput } from "../core/input";
 import { groupsFor } from "../core/layout";
+import { hasPlaceholder, isPlainSafe } from "../core/placeholder";
 import { isRaw, isRawFlow, raw, rawFlow, stripReserved, textOf } from "../core/raw";
 import type { View } from "../core/schema";
 import { accepts, blank, jsonKind, propView, summarize, view } from "../core/schema";
@@ -27,7 +28,15 @@ function fits(target: View, value: Json): boolean {
 
 /** A value as JSON for display, without the editor's internal "unquoted" marker. */
 export function showJson(value: Json, indent?: number): string {
-  return JSON.stringify(value, (_key, item: unknown) => (typeof item === "string" ? textOf(item) : item), indent);
+  const shown = (item: Json): Json =>
+    typeof item === "string"
+      ? textOf(item)
+      : Array.isArray(item)
+        ? item.map(shown)
+        : isObject(item)
+          ? Object.fromEntries(Object.entries(item).map(([key, child]) => [textOf(key), shown(child)]))
+          : item;
+  return JSON.stringify(shown(value), null, indent);
 }
 
 function Problems({ path }: { path: Path }) {
@@ -729,7 +738,7 @@ function MapField({ name, target, path, value, required }: FieldProps) {
   const [newKey, setNewKey] = useState("");
   const [newValue, setNewValue] = useState("");
   const keyInput = useRef<HTMLInputElement>(null);
-  const taken = (key: string) => entries.some(([existing]) => existing === key);
+  const taken = (key: string) => entries.some(([existing]) => textOf(existing) === textOf(key));
   const example = isObject(target.examples[0]) ? Object.entries(target.examples[0])[0] : undefined;
   const candidate = stripReserved(newKey).trim();
   const usable = candidate !== "" && candidate !== "__proto__" && !taken(candidate);
@@ -854,20 +863,25 @@ function KeyInput({
   onRename(key: string): void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const candidate = stripReserved(draft ?? value).trim();
+  // An unquoted key from the file (`X-${K}: v`) is shown without its marker and keeps it when
+  // renamed, as long as it can still be written unquoted: quoting would keep spaces axle trims.
+  const shown = textOf(value);
+  const candidate = stripReserved(draft ?? shown).trim();
   const bad = draft !== null && (candidate === "" || candidate === "__proto__" || isTaken(candidate));
   const finish = () => {
-    if (draft !== null && !bad && candidate !== value) onRename(candidate);
+    if (draft !== null && !bad && candidate !== shown) {
+      onRename(isRaw(value) && hasPlaceholder(candidate) && isPlainSafe(candidate) ? raw(candidate) : candidate);
+    }
     setDraft(null);
   };
   return (
     <input
       type="text"
       data-local-edit
-      aria-label={`Name (${value})`}
+      aria-label={`Name (${shown})`}
       className={bad ? "bad" : undefined}
       title={bad ? "This name is empty or already used; it will be kept as it was." : undefined}
-      value={draft ?? value}
+      value={draft ?? shown}
       spellCheck={false}
       autoComplete="off"
       onChange={event => setDraft(event.target.value)}
