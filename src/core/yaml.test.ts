@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { asBlock, raw, rawFlow } from "./raw";
 import { fromJsonText, hasRawPlaceholder, loadYaml, prune, savingRisks, toJsonText, toYaml } from "./yaml";
 import type { JsonObject } from "./types";
+import { validate } from "./validate";
 
 const sample = await Bun.file(new URL("./fixtures/axle.sample.yaml", import.meta.url)).text();
 
@@ -573,6 +574,17 @@ test("a typed block whose last line can become empty is written quoted", () => {
 test("a block value is shown in JSON as its text, and cannot be edited as JSON", () => {
   expect(toJsonText({ msg: asBlock("down ${R}\n", "") })).toBe('{\n  "msg": "down ${R}\\n"\n}');
   expect(hasRawPlaceholder({ msg: asBlock("down ${R}\n", "") })).toBe(true);
+});
+
+test("an unquoted value that looks like an alias is quoted, not a crash", () => {
+  for (const value of [raw("*2"), raw("*on"), raw("*.${ORIGIN}")]) {
+    const doc = { server: { max_connections: value }, cors: { allow_origins: [value] } };
+    expect(() => toYaml(doc)).not.toThrow();
+    expect(() => validate(doc)).not.toThrow();
+  }
+  expect(toYaml({ cors: { allow_origins: [raw("*.${ORIGIN}")] } })).toBe(
+    'cors:\n  allow_origins:\n    - "*.${ORIGIN}"\n',
+  );
 });
 
 test("empty lists and maps are written inline", () => {

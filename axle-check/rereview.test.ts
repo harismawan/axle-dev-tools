@@ -477,3 +477,34 @@ test("a whole-key placeholder that is unset makes axle refuse the file, so it ne
     expect(axleLoad(dump, input, { H: "" }).ok).toBe(false);
   }
 });
+
+// --- Ninth review -------------------------------------------------------------------------------
+
+test("ninth-review cases are flagged, refused, shown as errors, or kept exactly", () => {
+  const pairs = (count: number) =>
+    "request_headers:\n" + Array.from({ length: count }, (_, i) => `  env${i}\${E${i}}: a\n  env${i}: b\n`).join("");
+  const env = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`E${i}`, "x"]));
+  const n1 =
+    "response_headers:\n  X-${NET:-n}: a\n  Y-${MASK:-m}: b\nserver:\n  trusted_proxies: [\n    127.0.0.1/32,\n    ${NET}${MASK}\n  ]\n" +
+    BASE;
+  const cases: [string, string, Record<string, string>][] = [
+    ["empty whole key after an explicit key", FB + "          ? k\n          ${H}: v\n", {}],
+    ["empty-default whole key after an explicit key", FB + "          ? k\n          ${H:-}: v\n", {}],
+    ["six breakers beside an unset pair", pairs(6) + n1, env(6)],
+    ["twelve breakers beside an unset pair", pairs(12) + n1, env(12)],
+  ];
+  const silent: string[] = [];
+  for (const [label, input, vars] of cases) {
+    const loaded = loadYaml(input);
+    if (!loaded.ok) continue;
+    const before = axleLoad(dump, input, vars);
+    const after = axleLoad(dump, toYaml(loaded.doc), vars);
+    const same =
+      before.ok === after.ok && JSON.stringify(before.ok && before.config) === JSON.stringify(after.ok && after.config);
+    const shown =
+      riskIssues(loaded.doc, loaded.risks).length +
+      validate(loaded.doc).filter(issue => issue.severity === "error").length;
+    if (!same && shown === 0) silent.push(label);
+  }
+  expect(silent).toEqual([]);
+});

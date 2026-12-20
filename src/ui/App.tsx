@@ -40,6 +40,14 @@ function sectionOf(path: Path): Section | undefined {
   return sections.find(section => section.fields.includes(String(path[0])));
 }
 
+function attempt<T>(run: () => T): { ok: true; value: T } | { ok: false; error: string } {
+  try {
+    return { ok: true, value: run() };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export function App() {
   const history = useHistory();
   const { doc } = history;
@@ -58,10 +66,31 @@ export function App() {
   const [accepted, setAccepted] = useState<ReadonlySet<string>>(() => new Set());
   // Re-checked on every edit: a field stops being flagged once its value is changed.
   const riskWarnings = useMemo(() => riskIssues(doc, risks, accepted), [doc, risks, accepted]);
-  const issues = useMemo(() => indexIssues([...riskWarnings, ...validate(doc)]), [doc, riskWarnings]);
-  const yaml = useMemo(() => toYaml(doc), [doc]);
+  // A bug in checking or writing must not take the page (and the unsaved edits) down: it is shown
+  // as a problem, the download is held back, and the last edit can be undone.
+  const written = useMemo(() => attempt(() => toYaml(doc)), [doc]);
+  const checked = useMemo(() => attempt(() => validate(doc)), [doc]);
+  const failure = written.ok ? (checked.ok ? null : checked.error) : written.error;
+  const issues = useMemo(
+    () =>
+      indexIssues([
+        ...riskWarnings,
+        ...(checked.ok ? checked.value : []),
+        ...(failure === null
+          ? []
+          : [
+              {
+                path: [],
+                severity: "error" as const,
+                message: `The editor failed on the last edit (${failure}). Undo it`,
+              },
+            ]),
+      ]),
+    [riskWarnings, checked, failure],
+  );
+  const yaml = written.ok ? written.value : "";
   const envVars = useMemo(() => collectEnvVars(doc), [doc]);
-  const dirty = loaded !== null && yaml !== savedYaml;
+  const dirty = loaded !== null && (failure !== null || yaml !== savedYaml);
   const errorCount = issues.under.get("")?.errors ?? 0;
   const warningCount = issues.under.get("")?.warnings ?? 0;
 
@@ -116,6 +145,7 @@ export function App() {
   };
 
   const download = () => {
+    if (failure !== null) return;
     const url = URL.createObjectURL(new Blob([yaml], { type: "application/yaml" }));
     const link = document.createElement("a");
     link.href = url;
@@ -296,7 +326,13 @@ export function App() {
           >
             New
           </button>
-          <button type="button" className="primary" onClick={download} title="Download (Ctrl+S)">
+          <button
+            type="button"
+            className="primary"
+            onClick={download}
+            disabled={failure !== null}
+            title={failure !== null ? "Undo the last edit first: the editor failed on it" : "Download (Ctrl+S)"}
+          >
             Download YAML
           </button>
         </header>

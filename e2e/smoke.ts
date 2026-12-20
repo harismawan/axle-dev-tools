@@ -302,6 +302,13 @@ try {
   );
   await clickButton("Undo", ".topbar");
   check((await yaml()) === added, "undo restores the number field");
+  await fill(field(["server", "max_connections"], "input"), "*2");
+  check((await count(".topbar")) === 1, "a value that looks like a YAML alias does not take the page down");
+  check(
+    (await text(field(["server", "max_connections"], ".problems"))).includes("Cannot be written without quotes"),
+    "and is reported like any other value that needs quotes",
+  );
+  await clickButton("Undo", ".topbar");
 
   step = "download";
   check((await count(".dot")) === 1, "there are changes to download");

@@ -465,6 +465,11 @@ function readDynamicMap(node: YAMLMap, path: Path, context: ReadContext): JsonOb
   return out;
 }
 
+/** Whether the file may use an explicit key (`? key`); false positives (in quoted text) are fine. */
+function hasExplicitKey(source: string): boolean {
+  return /(^|[\s[{,])\?(\s|$)/m.test(maskPlaceholders(source).text);
+}
+
 /** Variables written as a whole unquoted key with no default, or an empty one (`${H}`, `${H:-}`). */
 function wholeKeyPlaceholders(doc: Json): Set<string> {
   const found = new Set<string>();
@@ -1075,7 +1080,8 @@ export function savingRisks(
   // A variable that is a whole unquoted key with nothing to fall back on (`${H}: v`): unset or
   // empty, the key is empty and axle refuses the file, whatever the other variables are. Those
   // probes can be skipped; they would only make every group unreadable.
-  const wholeKeyVariables = wholeKeyPlaceholders(doc);
+  // Not after an explicit key (`? k`) with no value: an empty key line then becomes its value.
+  const wholeKeyVariables = hasExplicitKey(source) ? new Set<string>() : wholeKeyPlaceholders(doc);
   /** Groups of key variables in which no two share a block. */
   const keyLayers = (candidates: string[]): string[][] => {
     const layers: { names: string[]; blocks: Set<string> }[] = [];
@@ -1298,7 +1304,7 @@ export function savingRisks(
         // A few key variables may break the file on their own; without them, try all at once
         // again before splitting key variables of one block apart. The search is cut short (it
         // costs readings per variable) when it does not narrow things down quickly.
-        const broken = breakers(open, probe, all, Math.max(8, Math.ceil(open.length / 8)));
+        const broken = breakers(open, probe, all, Math.max(48, Math.ceil(open.length / 2)));
         if (broken.length > 0 && broken.length < open.length) {
           const rest = open.filter(name => !broken.includes(name));
           const retried = differ(lookupFor(rest));

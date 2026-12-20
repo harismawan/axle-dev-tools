@@ -162,6 +162,7 @@ function decode(raw: string, context: Context): string {
   if (context === "single") return raw.replaceAll("''", "'");
   if (context !== "double" || !raw.includes("\\")) return raw;
   const doc = parseDocument(`"${raw}"`, { schema: "failsafe" });
+  // A double-quoted scalar cannot hold an alias, so this does not throw.
   const value: unknown = doc.errors.length === 0 ? doc.toJS() : null;
   return typeof value === "string" ? value : raw;
 }
@@ -499,7 +500,12 @@ export function restore(text: string, tokens: readonly Token[]): string {
 function parsesAs(masked: string, expected: unknown): boolean {
   const doc = parseDocument(masked, { schema: "failsafe" });
   if (doc.errors.length > 0 || doc.comment || doc.commentBefore) return false;
-  return JSON.stringify(doc.toJS()) === JSON.stringify(expected);
+  try {
+    return JSON.stringify(doc.toJS()) === JSON.stringify(expected);
+  } catch {
+    // `*name` is an alias, to an anchor that is not there.
+    return false;
+  }
 }
 
 /**
