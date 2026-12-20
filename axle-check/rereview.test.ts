@@ -7,6 +7,7 @@
 // Silently changing the meaning is the only failure.
 
 import { beforeAll, expect, test } from "bun:test";
+import { riskIssues } from "../src/core/risk";
 import { loadYaml, toYaml } from "../src/core/yaml";
 import { validate } from "../src/core/validate";
 import { axleLoad, axleRepo, buildDump } from "./axle";
@@ -159,5 +160,89 @@ test("duplicate keys that only collide after unescaping are refused", () => {
     expect(axleLoad(dump, input, { A: "a" }).ok).toBe(false);
     const loaded = loadYaml(input);
     expect(loaded.ok ? "opened" : loaded.errors[0]).toContain("appears twice");
+  }
+});
+
+// --- Third review: a placeholder elsewhere in the file must not blind the detector -------------
+
+const COMPANIONS: [string, string, string, Record<string, string>][] = [
+  [
+    "required secret",
+    `auth:\n  jwt:\n    secret: "\${JWT_SECRET:?JWT_SECRET must be set}"\n`,
+    "",
+    { JWT_SECRET: SECRET },
+  ],
+  ["unquoted number", "", "        retries: ${RETRIES:-2}\n", {}],
+  ["unquoted text", "server:\n  request_id_header: ${RID:-X-Request-Id}\n", "", {}],
+  ["single-quoted text", "logging:\n  level: '${LOG_LEVEL:-info}'\n", "", {}],
+  ["placeholder key without default", "", "        extra_headers:\n          ${HDR}: v\n", { HDR: "X-H" }],
+  [
+    "two placeholder keys",
+    "",
+    "        extra_headers:\n          X-${H1}: one\n          X-${H2}: two\n",
+    { H1: "a", H2: "b" },
+  ],
+];
+
+const DETECT_ONLY: [string, string][] = [
+  ["multi-line flow list, optional item", "input_headers: [\n  a,\n  ${X}\n]\n"],
+  ["multi-line flow list, default with comma", "input_headers: [\n  ${X:-a, b}\n]\n"],
+  ["quoted multi-line", 'name: "a\n  ${X}\n  c"\n'],
+  ["folded, mid-line", "name: >-\n  a ${X} c\n"],
+  ["anchor + quoted placeholder", 'name: &n "p ${X}"\n'],
+  ["anchor + single-quoted default", "name: &n '${X:-it''s}'\n"],
+  ["!!str + quoted default", 'name: !!str "${X:-a\\nb}"\n'],
+  ["placeholder key with default", "${X:-name}: 0x1F\n"],
+  ["explicit block key", "response_headers:\n  ? |-\n    X-${X:-a}\n  : v\n"],
+];
+
+const XS: Record<string, string>[] = [
+  {},
+  { X: "x" },
+  { X: " a" },
+  { X: "x\ny" },
+  { X: "b\n" },
+  { X: "a\\nb" },
+  { X: "it's" },
+  { X: "5" },
+];
+
+test("an ordinary placeholder elsewhere in the file does not hide a risk", () => {
+  const silent: string[] = [];
+  for (const [label, front] of DETECT_ONLY) {
+    for (const [companion, cFront, cBack, cEnv] of COMPANIONS) {
+      const input = front + cFront + BASE + cBack;
+      const loaded = loadYaml(input);
+      if (!loaded.ok) continue;
+      const output = toYaml(loaded.doc);
+      for (const x of XS) {
+        const env = { ...cEnv, ...x };
+        const before = axleLoad(dump, input, env);
+        if (!before.ok) continue;
+        const after = axleLoad(dump, output, env);
+        if (after.ok && JSON.stringify(after.config) === JSON.stringify(before.config)) continue;
+        // A difference must be flagged on a field, or for the whole file.
+        const marked = loaded.risks.length > 0 && riskIssues(loaded.doc, loaded.risks).length > 0;
+        if (!marked) silent.push(`${label} + ${companion} with ${JSON.stringify(env)}`);
+      }
+    }
+  }
+  expect(silent).toEqual([]);
+});
+
+test("ordinary files raise no warning", async () => {
+  const sample = await Bun.file(new URL("../src/core/fixtures/axle.sample.yaml", import.meta.url)).text();
+  const files = [
+    sample,
+    sample.replace('level: "info"', "level: '${LOG_LEVEL:-info}'"),
+    `name: $\${NOT_A_VAR}\nlogging:\n  level: "\${X:-info}"\n${BASE}`,
+    `name: '\${X}'\n${BASE}`,
+    `response_headers:\n  X-\${REGION:-eu}-Info: 100\n${BASE}`,
+  ];
+  for (const file of files) {
+    const loaded = loadYaml(file);
+    if (!loaded.ok) throw new Error(loaded.errors.join("\n"));
+    expect(loaded.risks).toEqual([]);
+    expect(validate(loaded.doc).filter(issue => issue.severity === "error")).toEqual([]);
   }
 });

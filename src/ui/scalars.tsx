@@ -61,7 +61,7 @@ function StringControl({ target, value, required, onChange, ariaLabel }: ScalarP
     typeof target.default === "string" && target.default !== "" && target.format !== "axle-duration";
   const block = typeof value === "string" && isBlock(value) ? blockChomp(value) : null;
   const commit = (typed: string, asUnquoted = unquoted) => {
-    const next = block !== null ? blockInput(typed, block) : textInput(typed, asUnquoted);
+    const next = block !== null ? blockInput(typed) : textInput(typed, asUnquoted);
     onChange(textOf(next) === "" && !required && !emptyIsDistinct ? undefined : next);
   };
   const suggestions = target.examples.filter(example => typeof example === "string");

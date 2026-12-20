@@ -40,9 +40,11 @@ import {
   maskPlaceholders,
   restore,
   scanLogical,
+  substitutionRefused,
+  tokenText,
   unmask,
   variableNames,
-  tokenText,
+  variableUses,
   verbatimToken,
 } from "./placeholder";
 import { asBlock, blockChomp, isBlock, isRaw, isRawFlow, raw, RESERVED, rawFlow, textOf } from "./raw";
@@ -59,8 +61,8 @@ import type { View } from "./schema";
 import { accepts, branchFor, propView, rootView, view } from "./schema";
 import type { Json, JsonObject, Path } from "./types";
 import { deepEqual, formatPath, isObject } from "./types";
+import { getIn } from "./edit";
 import type { Risk } from "./risk";
-import { valuesMentioning } from "./risk";
 import { kindName } from "./validate";
 
 export type LoadResult =
@@ -213,12 +215,19 @@ function readScalar(node: Scalar, target: View | undefined, path: Path, context:
     // `!!int 5` where axle wants text (or `!!float` where it wants a whole number) is rejected by
     // axle; keep the tag so the problem is reported instead of silently dropped.
     const kind = plainKind(target);
-    const conflicts =
-      (kind === "text" && node.tag !== `${TAG}null`) ||
-      (kind === "integer" && node.tag === `${TAG}float`) ||
-      ((kind === "integer" || kind === "number") && node.tag === `${TAG}bool`) ||
-      (kind === "boolean" && node.tag !== `${TAG}bool` && node.tag !== `${TAG}null`);
-    if (conflicts) return raw(`!!${node.tag.slice(TAG.length)} ${sourceOf(node, context).trim()}`);
+    // What axle (serde-saphyr) accepts for each kind of field, checked against axle by test:axle.
+    const accepted: Record<PlainKind, string[]> = {
+      text: ["null"],
+      integer: ["int", "null"],
+      number: ["float", "null"],
+      boolean: ["bool", "null"],
+      any: ["int", "float", "bool", "null"],
+    };
+    const conflicts = !accepted[kind].includes(node.tag.slice(TAG.length));
+    if (conflicts) {
+      const written = unmaskSource(sourceOf(node, context).trim(), context.tokens);
+      return raw(`!!${node.tag.slice(TAG.length)} ${written}`);
+    }
     quoted = false;
   }
 
@@ -269,9 +278,13 @@ function readMap(node: YAMLMap, target: View | undefined, path: Path, context: R
       if (Object.hasOwn(out, pair.key)) {
         throw new LoadError(`${formatPath(path)}: the key ${textOf(pair.key)} appears twice`);
       }
-      // The field a placeholder key stands for is unknown, so its value is read untyped.
-      const childTarget = isRaw(pair.key) ? undefined : childView(target, out, pair.key);
-      out[pair.key] = read(pair.value, childTarget, [...path, pair.key], context);
+      // The field a placeholder key stands for is unknown, so an unquoted value under it is kept
+      // exactly as written: axle types it by whatever field the key turns out to be.
+      if (isRaw(pair.key)) {
+        out[pair.key] = readUnderDynamicKey(pair.value, [...path, pair.key], context);
+        continue;
+      }
+      out[pair.key] = read(pair.value, childView(target, out, pair.key), [...path, pair.key], context);
       continue;
     }
     // `<<: *anchor` copies the anchor's keys in, without overriding keys written here.
@@ -299,10 +312,11 @@ function read(input: unknown, target: View | undefined, path: Path, context: Rea
   }
   if (node === null || node === undefined) return null;
   if (isScalar(node)) return readScalar(node, target, path, context);
-  if ((isMap(node) || isSeq(node)) && node.flow && hasUnquotedPlaceholder(node, context)) {
+  if ((isMap(node) || isSeq(node)) && node.flow && path.length > 0 && hasUnquotedPlaceholder(node, context)) {
     // Axle substitutes before it sees the list, so the variable decides how many items there are.
+    // Kept as written when it can stand on its own: one line, no alias to an anchor elsewhere.
     const source = sourceOf(node, context);
-    if (!/[\n\r]/.test(source)) return rawFlow(unmaskSource(source, context.tokens));
+    if (!/[\n\r]/.test(source) && !hasAlias(node)) return rawFlow(unmaskSource(source, context.tokens));
   }
   if (isMap(node)) return readMap(node, target, path, context);
   if (isSeq(node)) {
@@ -316,6 +330,23 @@ function read(input: unknown, target: View | undefined, path: Path, context: Rea
     return items;
   }
   throw new LoadError(`${formatPath(path)}: this YAML construct is not supported by this editor`);
+}
+
+function hasAlias(node: unknown): boolean {
+  if (isAlias(node)) return true;
+  if (isSeq(node)) return node.items.some(hasAlias);
+  if (isMap(node)) return node.items.some(pair => hasAlias(pair.key) || hasAlias(pair.value));
+  return false;
+}
+
+/** A value under a key that is itself a placeholder: unquoted scalars are kept verbatim. */
+function readUnderDynamicKey(input: unknown, path: Path, context: ReadContext): Json {
+  const node = resolveAlias(input, path, context);
+  if (isScalar(node) && node.type === Scalar.PLAIN && !node.tag && typeof node.value === "string") {
+    const logical = unmask(node.value, context.tokens);
+    return isNullText(literalOf(logical)) ? null : raw(logical);
+  }
+  return read(node, undefined, path, context);
 }
 
 /** Whether a flow collection holds an unquoted placeholder anywhere inside it. */
@@ -345,16 +376,31 @@ function countComments(text: string): number {
 
 /** Parse the text of an axle.yaml file. Never throws. */
 export function loadYaml(source: string): LoadResult {
-  const result = readYaml(source);
+  const result = readYaml(source, { literal: false });
   return result.ok ? { ...result, risks: savingRisks(source, result.doc) } : result;
 }
 
-function readYaml(source: string): LoadResult {
+/**
+ * Read YAML into a document. With `literal`, the text has no placeholders (it is the result of
+ * substitution): every `$` is literal and kept as written.
+ */
+function readYaml(source: string, options: { literal: boolean }): LoadResult {
   try {
     if (hasReservedCharacters(source)) {
       return { ok: false, errors: ["The file contains characters this editor reserves for itself (U+E000 to U+E004)"] };
     }
-    const masked = maskPlaceholders(source);
+    const forbidden = /[\u007f-\u0084\u0086-\u009f\ufffe\uffff]/.exec(source);
+    if (forbidden && !options.literal) {
+      const line = source.slice(0, forbidden.index).split("\n").length;
+      const code = forbidden[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
+      return {
+        ok: false,
+        errors: [
+          `Line ${line} contains the character U+${code}, which axle rejects anywhere in the file (even in a comment). Remove it, or write it as \\u${code} inside double quotes.`,
+        ],
+      };
+    }
+    const masked = options.literal ? { text: source, tokens: [] as Token[] } : maskPlaceholders(source);
     const docs = parseAllDocuments(masked.text, {
       version: "1.2",
       schema: "failsafe",
@@ -510,7 +556,10 @@ function isShortScalarList(items: Json[]): boolean {
 
 function toNode(value: Json, target: View | undefined, tokens: Token[]): Node {
   if (typeof value === "string") {
-    if (isBlock(value)) return plain(blockToken(textOf(value), blockChomp(value), tokens));
+    if (isBlock(value)) {
+      const text = textOf(value);
+      return hasPlaceholder(text) ? plain(blockToken(text, blockChomp(value), tokens)) : quotedText(text, tokens);
+    }
     if (isRawFlow(value) && isFlowSafe(textOf(value))) return plain(verbatimToken(textOf(value), tokens));
     if (!isRaw(value)) return quotedText(value, tokens);
     const text = textOf(value);
@@ -640,6 +689,8 @@ const PROBES: (string | undefined)[] = [
   'say "hi"',
   "it's",
   "back\\slash",
+  // A backslash escape that is valid inside YAML double quotes, so a value pasted unescaped is seen.
+  "a\\nb",
   "line\nbreak",
   "end\n",
 ];
@@ -654,25 +705,83 @@ function sortKeys(value: Json): Json {
   );
 }
 
-/**
- * What axle would load once the variables are substituted, as comparable text, or `null` if it
- * would refuse the file. Without placeholders the editor reads a file the way axle does (that is
- * what `bun run test:axle` checks), so its reading stands in for axle's here.
- */
-function meaning(source: string, lookup: (name: string) => string | undefined): string | null {
-  const substituted = interpolate(source, lookup);
-  if (!substituted.ok) return null;
-  const read = readYaml(substituted.text);
-  return read.ok ? JSON.stringify(sortKeys(prune(read.doc))) : null;
+/** What axle would load once substituted, or `null` if axle would refuse the file. */
+interface Meaning {
+  text: string;
+  value: Json;
 }
 
 /**
- * Compare the opened file with what the editor would write, with the variables substituted by
- * each probe value. Returns the variables whose placeholder cannot be kept exactly; empty when
- * saving is safe.
+ * What axle would load once the variables are substituted. Without placeholders the editor reads
+ * a file the way axle does (that is what `bun run test:axle` checks), so its reading stands in for
+ * axle's here. The substituted text is read as literal text: a `${...}` that a `$$` produced is
+ * not a placeholder any more.
+ */
+function meaning(source: string, lookup: (name: string) => string | undefined): Meaning | null {
+  const substituted = interpolate(source, lookup);
+  if (!substituted.ok) return null;
+  const read = readYaml(substituted.text, { literal: true });
+  if (!read.ok) return null;
+  const value = sortKeys(prune(read.doc));
+  return { text: JSON.stringify(value), value };
+}
+
+/** Paths (in the documents being compared) where `a` and `b` differ, at most `limit` of them. */
+function differences(a: Json | undefined, b: Json | undefined, path: Path = [], out: Path[] = [], limit = 20): Path[] {
+  if (out.length >= limit || JSON.stringify(a) === JSON.stringify(b)) return out;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let index = 0; index < Math.max(a.length, b.length); index++)
+      differences(a[index], b[index], [...path, index], out, limit);
+    return out;
+  }
+  if (isObject(a) && isObject(b)) {
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)]))
+      differences(a[key], b[key], [...path, key], out, limit);
+    return out;
+  }
+  out.push(path);
+  return out;
+}
+
+/**
+ * The stored values in `doc` at or under the place `path` points to. The path comes from a
+ * substituted reading, so it may run past the end of the document (an extra list item) or through
+ * a key that is a placeholder; it is shortened until it lands on something.
+ */
+function valuesAt(doc: JsonObject, path: Path): string[] {
+  for (let length = path.length; length > 0; length--) {
+    const node = getIn(doc, path.slice(0, length));
+    if (node === undefined) continue;
+    const found: string[] = [];
+    const collect = (value: Json) => {
+      if (typeof value === "string") found.push(value);
+      else if (Array.isArray(value)) value.forEach(collect);
+      else if (isObject(value)) {
+        for (const [key, child] of Object.entries(value)) {
+          if (key.includes("$") || isRaw(key)) found.push(key);
+          collect(child);
+        }
+      }
+    };
+    collect(node);
+    return found;
+  }
+  return [];
+}
+
+/**
+ * Compare the opened file with what the editor would write, with variables set to probe values
+ * while the others keep distinct ordinary values. Returns the variables whose placeholder cannot
+ * be written back exactly; empty when saving is safe.
  *
- * All variables get the same probe at once; only when that shows a difference is the set of
- * variables split in halves to find which ones cause it, so a large file stays fast.
+ * - A probe that axle would refuse in the opened file is skipped for that variable: the file does
+ *   not work with that value anyway, so writing it differently cannot break a working deployment.
+ * - A variable none of whose probes could be compared is reported, so the user is never told a
+ *   file is safe when it was not checked.
+ * - For speed, variables are probed in groups and split only when a group differs or cannot be
+ *   read; values the quoting cannot hold are ruled out without reading the file at all. A group is
+ *   only cleared when it was read and agreed, so a variable that makes the file fail cannot hide
+ *   what another one does.
  */
 export function savingRisks(source: string, doc: JsonObject): Risk[] {
   const names = variableNames(source);
@@ -683,28 +792,61 @@ export function savingRisks(source: string, doc: JsonObject): Risk[] {
   } catch {
     return names.map(name => ({ name, values: [] }));
   }
-  // A probe given to `chosen`; every other variable is set to a neutral value.
-  const differs = (probe: string | undefined, chosen: ReadonlySet<string> | null) => {
-    const lookup = (name: string) => (chosen === null || chosen.has(name) ? probe : "x");
-    return meaning(source, lookup) !== meaning(output, lookup);
-  };
+  // Distinct ordinary values, so two placeholder keys never collide by accident.
+  const neutral = new Map(names.map((name, index) => [name, `v${index + 1}`]));
+  const uses = variableUses(source);
+
   const risky = new Set<string>();
-  const narrow = (probe: string | undefined, group: string[]) => {
-    if (group.length === 0 || !differs(probe, new Set(group))) return;
+  const compared = new Set<string>();
+  /** For each risky variable, the stored values where the two readings differed. */
+  const places = new Map<string, Set<string>>();
+  const record = (names: string[], before: Meaning, after: Meaning | null) => {
+    const paths = after === null ? [[]] : differences(before.value, after.value);
+    const found = paths.flatMap(path => valuesAt(doc, path));
+    for (const name of names) {
+      const set = places.get(name) ?? new Set<string>();
+      found.forEach(value => set.add(value));
+      places.set(name, set);
+    }
+  };
+
+  /** Probe `group` with `probe`; the rest keep their ordinary values. */
+  const check = (group: string[], probe: string | undefined) => {
+    if (group.length === 0) return;
+    const chosen = new Set(group);
+    const lookup = (name: string) => (chosen.has(name) ? probe : neutral.get(name));
+    const before = meaning(source, lookup);
+    const after = before === null ? null : meaning(output, lookup);
+    if (before !== null && after !== null && before.text === after.text) {
+      group.forEach(name => compared.add(name));
+      return;
+    }
     if (group.length === 1) {
+      // Unreadable with this value: axle refuses the opened file, so nothing to protect.
+      if (before === null) return;
+      compared.add(group[0]!);
       risky.add(group[0]!);
+      record(group, before, after);
       return;
     }
     const half = Math.ceil(group.length / 2);
-    narrow(probe, group.slice(0, half));
-    narrow(probe, group.slice(half));
+    const risksBefore = risky.size;
+    check(group.slice(0, half), probe);
+    check(group.slice(half), probe);
+    // The group differs, but no variable on its own does: they only differ together.
+    if (before !== null && risky.size === risksBefore) {
+      group.forEach(name => risky.add(name));
+      record(group, before, after);
+    }
   };
+
   for (const probe of PROBES) {
-    if (!differs(probe, null)) continue;
-    const before = risky.size;
-    narrow(probe, names);
-    // The difference only shows when several variables change together.
-    if (risky.size === before) names.forEach(name => risky.add(name));
+    check(
+      names.filter(name => !risky.has(name) && !substitutionRefused(uses.get(name) ?? [], probe)),
+      probe,
+    );
   }
-  return names.filter(name => risky.has(name)).map(name => ({ name, values: valuesMentioning(doc, name) }));
+  for (const name of names) if (!compared.has(name)) risky.add(name);
+  // A variable that was never compared has no place; its warning covers the whole file.
+  return names.filter(name => risky.has(name)).map(name => ({ name, values: [...(places.get(name) ?? [])] }));
 }

@@ -46,6 +46,12 @@ test("the warning follows the value when items move", () => {
   expect(warnings(removeItem(doc, ["endpoints"], 1), risks)).toEqual([]);
 });
 
+test("the warning sits where axle's reading changes, not on other uses of the variable", () => {
+  // Only `name` changes (the escaped brace ends the placeholder early once written plainly).
+  const { doc, risks } = open(`name: "\${X:-a\\x7Db}"\nserver:\n  request_id_header: "\${X:-X-Request-Id}"\n${BASE}`);
+  expect(warnings(doc, risks).map(line => line.split(":")[0])).toEqual(["warning name"]);
+});
+
 test("a copy of the value is flagged too", () => {
   const { doc, risks } = open(`name: "a\n  \${X}\n  c"\n${BASE}`);
   const copied = setIn(doc, ["logging", "level"], "a ${X} c");

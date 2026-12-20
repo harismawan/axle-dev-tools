@@ -32,7 +32,13 @@ export function textInput(typed: string, unquoted: boolean): string {
   return unquoted ? raw(text) : text;
 }
 
-/** Text that was a `|` block in the file stays a block while it is edited. */
-export function blockInput(typed: string, chomp: string): string {
-  return asBlock(stripReserved(typed), chomp);
+/**
+ * Text that was a `|` block in the file stays a block while it is edited. The chomping indicator
+ * follows the text, so the block reads back exactly as typed: `|-` with no line break at the end,
+ * `|` with one, `|+` with more.
+ */
+export function blockInput(typed: string): string {
+  const text = stripReserved(typed).replace(/\r\n?/g, "\n");
+  const trailing = /\n*$/.exec(text)![0].length;
+  return asBlock(text, trailing === 0 ? "-" : trailing === 1 ? "" : "+");
 }

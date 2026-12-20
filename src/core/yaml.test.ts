@@ -108,9 +108,13 @@ test("text that only looks like a placeholder stays literal", () => {
 
 test("placeholders in keys", () => {
   const doc = load('response_headers:\n  "${LEAD}": v\n  ${PLAIN}: w\n  "<<": x\n');
-  expect(doc).toEqual({ response_headers: { "${LEAD}": "v", [raw("${PLAIN}")]: "w", "<<": "x" } });
-  // An unquoted key stays unquoted: axle trims spaces from it, but not from a quoted one.
-  expect(toYaml(doc)).toBe('response_headers:\n  "${LEAD}": "v"\n  ${PLAIN}: "w"\n  "<<": "x"\n');
+  // An unquoted key stays unquoted: axle trims spaces from it, but not from a quoted one. The
+  // field it stands for is unknown, so an unquoted value under it is kept exactly as written.
+  expect(doc).toEqual({ response_headers: { "${LEAD}": "v", [raw("${PLAIN}")]: raw("w"), "<<": "x" } });
+  expect(toYaml(doc)).toBe('response_headers:\n  "${LEAD}": "v"\n  ${PLAIN}: w\n  "<<": "x"\n');
+  const typed = load("server:\n  ${K}: 0x1F\n${K2:-name}: TRUE\n");
+  // Unknown keys (and placeholder keys) come after the known fields, in their original order.
+  expect(toYaml(typed)).toBe("server:\n  ${K}: 0x1F\n${K2:-name}: TRUE\n");
 });
 
 test("only true and false are booleans; anything else is kept and reported", () => {
@@ -445,6 +449,36 @@ test("reserved characters cannot sneak in through escapes or JSON", () => {
 test("a key that appears twice once unescaped is refused", () => {
   const result = loadYaml('response_headers:\n  "X-$$": one\n  "X-$$": two\n');
   expect(result.ok ? "opened" : result.errors[0]).toBe("response_headers: the key X-$$ appears twice");
+});
+
+test("a variable that cannot be checked at all is reported, not assumed safe", () => {
+  // The two keys are the same for every value of H, so no substituted file can be read.
+  const result = loadYaml("response_headers:\n  ${H}: one\n  ${H:-}: two\n");
+  expect(result.ok && result.risks).toEqual([{ name: "H", values: [] }]);
+});
+
+test("a flow list with an alias inside is not kept verbatim (it would not stand on its own)", () => {
+  const doc = load("endpoints:\n  - path: /a\n    backends:\n      - group: &g grp\n        allow: [*g, ${Y}]\n");
+  expect(() => toYaml(doc)).not.toThrow();
+  expect(toYaml(doc)).toContain('allow:\n          - "grp"\n          - ${Y}\n');
+});
+
+test("a one-line JSON-style file with a placeholder opens", () => {
+  const result = loadYaml('{"name":${X},"endpoints":[{"path":"/a","backends":[{"hosts":["http://h:1"]}]}]}\n');
+  expect(result.ok && result.doc.name).toBe(raw("${X}"));
+});
+
+test("a tag that does not fit the field is kept with its placeholder, not with the editor's tokens", () => {
+  const yaml = toYaml(load("name: !!int ${X:-5}\nrate_limit:\n  per_second: !!int 5\n"));
+  expect(yaml).toBe("name: !!int ${X:-5}\nrate_limit:\n  per_second: !!int 5\n");
+  expect(/[\uE000-\uE004]/.test(yaml)).toBe(false);
+});
+
+test("characters axle rejects anywhere in a file are reported when opening it", () => {
+  const result = loadYaml("# comment \u0080\nname: edge\n");
+  expect(result.ok ? "opened" : result.errors[0]).toStartWith(
+    "Line 1 contains the character U+0080, which axle rejects",
+  );
 });
 
 test("empty lists and maps are written inline", () => {

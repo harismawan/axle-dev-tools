@@ -438,12 +438,17 @@ export function maskLogical(logical: string, tokens: Token[]): string {
 /** A `|` block scalar: header, then each line of `content` indented under its key. */
 function blockText(chomp: string, content: string, parentIndent: number): string {
   const indent = parentIndent + 2;
-  const lines = (chomp === "+" ? content : content.replace(/\n$/, "")).split("\n");
-  if (chomp === "+" && lines.at(-1) === "") lines.pop();
-  // An indentation indicator is needed when the first non-empty line starts with a space.
+  // The content lines, without the line breaks at the end, which the chomping indicator stands for.
+  const body = content.replace(/\n+$/, "");
+  const trailing = content.length - body.length;
+  const lines = body.split("\n");
+  // An indentation indicator is needed when the first non-empty line starts with a space or tab.
   const first = lines.find(line => line !== "") ?? "";
-  const header = `|${first.startsWith(" ") ? "2" : ""}${chomp}`;
-  return [header, ...lines.map(line => (line === "" ? "" : " ".repeat(indent) + line))].join("\n");
+  const header = `|${/^[ \t]/.test(first) ? "2" : ""}${chomp}`;
+  const written = lines.map(line => (line === "" ? "" : " ".repeat(indent) + line));
+  // `|+` keeps every line break at the end: one ends the last line, each further one is a blank line.
+  if (chomp === "+") for (let extra = 1; extra < trailing; extra++) written.push("");
+  return [header, ...written].join("\n");
 }
 
 /** A token written back as a `|` block scalar holding `content` (a logical string). */
@@ -578,6 +583,38 @@ export function interpolate(source: string, lookup: (name: string) => string | u
   return error === null ? { ok: true, text } : { ok: false, error };
 }
 
+export interface Use {
+  context: Context;
+  op: ":-" | ":?" | null;
+}
+
+/** Every place each environment variable is used in a YAML source: quoting style and operator. */
+export function variableUses(source: string): Map<string, Use[]> {
+  const uses = new Map<string, Use[]>();
+  for (const token of maskPlaceholders(source).tokens) {
+    const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)(:[-?])?/.exec(token.raw);
+    if (!match) continue;
+    const name = match[1]!;
+    uses.set(name, [...(uses.get(name) ?? []), { context: token.context, op: (match[2] as Use["op"]) ?? null }]);
+  }
+  return uses;
+}
+
+/**
+ * Whether axle refuses to substitute `value` (undefined: unset) into these uses, without reading
+ * the file: an unset `${VAR:?}`, or a value the quoting style cannot hold.
+ */
+export function substitutionRefused(uses: readonly Use[], value: string | undefined): boolean {
+  if (value === undefined || value === "") return uses.some(use => use.op === ":?");
+  const control = [...value].some(ch => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f);
+  return uses.some(use => {
+    if (use.context === "plain") return plainValueError(value);
+    if (use.context === "single") return control;
+    if (use.context === "block") return value.includes("\0") || value.includes("\r");
+    return false;
+  });
+}
+
 /** The names of the environment variables a YAML source refers to. */
 export function variableNames(source: string): string[] {
   const names = new Set<string>();
@@ -591,9 +628,14 @@ export function variableNames(source: string): string[] {
 /** Whether `text` is a one-line YAML `[ ]` or `{ }` collection that parses cleanly on its own. */
 export function isFlowSafe(text: string): boolean {
   if (!/^[[{]/.test(text) || /[\n\r]/.test(text) || hasReservedCharacters(text)) return false;
-  const masked = maskPlaceholders(`k: ${text}\n`);
-  const doc = parseDocument(masked.text, { schema: "failsafe" });
-  if (doc.errors.length > 0 || doc.comment) return false;
-  const value: unknown = doc.toJS();
-  return typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 1;
+  try {
+    const masked = maskPlaceholders(`k: ${text}\n`);
+    const doc = parseDocument(masked.text, { schema: "failsafe" });
+    if (doc.errors.length > 0 || doc.comment) return false;
+    const value: unknown = doc.toJS();
+    return typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 1;
+  } catch {
+    // An alias to an anchor outside the text, for example.
+    return false;
+  }
 }

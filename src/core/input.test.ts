@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { booleanInput, numberInput, textInput } from "./input";
+import { blockInput, booleanInput, numberInput, textInput } from "./input";
+import { asBlock } from "./raw";
 import { raw } from "./raw";
 
 test("typed numbers become numbers", () => {
@@ -37,4 +38,11 @@ test("text fields, quoted or not, never keep the editor's reserved characters", 
   expect(textInput("${HOST}", false)).toBe("${HOST}");
   expect(textInput("${HOST}", true)).toBe(raw("${HOST}"));
   expect(textInput("a\uE000b\uE002", false)).toBe("ab");
+});
+
+test("text typed into a block field reads back exactly as typed", () => {
+  expect(blockInput("a ${X}")).toBe(asBlock("a ${X}", "-"));
+  expect(blockInput("a ${X}\n")).toBe(asBlock("a ${X}\n", ""));
+  expect(blockInput("a ${X}\n\n")).toBe(asBlock("a ${X}\n\n", "+"));
+  expect(blockInput("a\r\nb ${X}")).toBe(asBlock("a\nb ${X}", "-"));
 });
