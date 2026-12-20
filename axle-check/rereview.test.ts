@@ -8,7 +8,7 @@
 
 import { beforeAll, expect, test } from "bun:test";
 import { riskIssues } from "../src/core/risk";
-import { loadYaml, toYaml } from "../src/core/yaml";
+import { hasRawPlaceholder, loadYaml, toJsonText, toYaml } from "../src/core/yaml";
 import { validate } from "../src/core/validate";
 import { axleLoad, axleRepo, buildDump } from "./axle";
 
@@ -377,4 +377,52 @@ test("sixth-review cases are flagged, refused, shown as errors, or kept exactly"
     if (!same && shown === 0) silent.push(label);
   }
   expect(silent).toEqual([]);
+});
+
+// --- Seventh review -----------------------------------------------------------------------------
+
+const PAIR = "          k0: [\n            a,\n            ${D}${A}\n          ]\n";
+
+test("seventh-review cases are flagged, refused, shown as errors, or kept exactly", () => {
+  const cases: [string, string, Record<string, string>][] = [
+    [
+      "unset pair beside an emptied quoted key",
+      "response_headers:\n  ${HDR}: v\n" + FB + '          "${A}": v\n' + PAIR,
+      { HDR: "X-H" },
+    ],
+    [
+      "unset pair beside a key that collides when unset",
+      FB + "          env${E}: 1\n" + PAIR + "          env: 2\n        extra_headers:\n          X-${A:-a}: v\n",
+      { E: "x" },
+    ],
+    [
+      "unset pair beside a default that is not valid YAML",
+      FB + PAIR + "          bin: ${E:-!!binary} YWJj\n",
+      { E: "x" },
+    ],
+    ["placeholder as an alias name", be("        group: &g1 grp\n        target: *${WHICH}\n"), { WHICH: "g1" }],
+  ];
+  const silent: string[] = [];
+  for (const [label, input, env] of cases) {
+    const loaded = loadYaml(input);
+    if (!loaded.ok) continue;
+    const before = axleLoad(dump, input, env);
+    const after = axleLoad(dump, toYaml(loaded.doc), env);
+    const same =
+      before.ok === after.ok && JSON.stringify(before.ok && before.config) === JSON.stringify(after.ok && after.config);
+    const shown =
+      riskIssues(loaded.doc, loaded.risks).length +
+      validate(loaded.doc).filter(issue => issue.severity === "error").length;
+    if (!same && shown === 0) silent.push(label);
+  }
+  expect(silent).toEqual([]);
+});
+
+test("a block inside free-form JSON is not offered for editing as JSON", () => {
+  const loaded = loadYaml(FB + "          msg: |\n            down in ${REGION}\n          code: 503\n");
+  if (!loaded.ok) throw new Error("not opened");
+  const fallback = loaded.doc.endpoints![0].backends[0].fallback;
+  expect(hasRawPlaceholder(fallback)).toBe(true);
+  expect(toJsonText(fallback)).not.toMatch(/[\uE000-\uE004]|"cdown/);
+  expect(toJsonText(fallback)).toContain('"down in ${REGION}\\n"');
 });

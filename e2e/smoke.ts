@@ -447,6 +447,20 @@ try {
   check((await yaml()).startsWith('name: "edge ${SUFFIX} gateway"'), "without changing the value");
   await fill(field(["name"], "input"), "edited");
 
+  step = "a block from the file typed back unchanged";
+  await view.evaluate("window.__answer = true");
+  await uploadFile(
+    "block.yaml",
+    'name: |-\n  ${X:-  dev}\nendpoints:\n  - path: /a\n    backends:\n      - hosts: ["http://h:1"]\n',
+  );
+  check((await yaml()).startsWith("name: |-\n  ${X:-  dev}\n"), "the block is written back as it was");
+  await fill(field(["name"], "textarea"), "${X:-  dev}x");
+  check((await yaml()).startsWith('name: "${X:-  dev}x"'), "typed text whose default changes the block is quoted");
+  await view.press("Backspace");
+  await settle();
+  check((await yaml()).startsWith("name: |-\n  ${X:-  dev}\n"), "typing the original back keeps the original block");
+  await fill(field(["name"], "textarea"), "edited");
+
   step = "unsaved changes are not discarded without asking";
   check((await count(".dot")) === 1, "there are unsaved changes");
   const promptsBefore = Number(await view.evaluate("window.__confirms.length"));
@@ -462,7 +476,7 @@ try {
   await view.cdp("DOM.setFileInputFiles", { nodeId: picker, files: [join(work, "other.yaml")] });
   await waitFor(`window.__confirms.length === ${promptsBefore + 1}`, "the discard prompt");
   await settle();
-  check((await text(".file")).startsWith("folded.yaml"), "answering no keeps the current file");
+  check((await text(".file")).startsWith("block.yaml"), "answering no keeps the current file");
   check((await yaml()).startsWith('name: "edited"'), "and its contents");
 
   step = "page errors";

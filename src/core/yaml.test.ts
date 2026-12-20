@@ -557,6 +557,24 @@ test("aliases under a placeholder key count towards the million-value limit", ()
   expect(result.ok ? "opened" : result.errors[0]).toContain("more than a million values");
 });
 
+test("a placeholder in an anchor or alias name is refused with a readable message", () => {
+  const result = loadYaml("name: &n1 a\nlogging:\n  level: *${WHICH}\n");
+  expect(result.ok ? "opened" : result.errors[0]).toBe(
+    "The anchor or alias *${WHICH} is built from a placeholder, which this editor does not support",
+  );
+});
+
+test("a typed block whose last line can become empty is written quoted", () => {
+  expect(toYaml({ name: asBlock(" a\n${X}", "-", true) })).toBe('name: " a\\n${X}"\n');
+  expect(toYaml({ name: asBlock("$${X}\n${Y}", "-", true) })).toBe('name: "$${X}\\n${Y}"\n');
+  expect(toYaml({ name: asBlock("x\n${X}\ny", "-", true) })).toBe("name: |-\n  x\n  ${X}\n  y\n");
+});
+
+test("a block value is shown in JSON as its text, and cannot be edited as JSON", () => {
+  expect(toJsonText({ msg: asBlock("down ${R}\n", "") })).toBe('{\n  "msg": "down ${R}\\n"\n}');
+  expect(hasRawPlaceholder({ msg: asBlock("down ${R}\n", "") })).toBe(true);
+});
+
 test("empty lists and maps are written inline", () => {
   expect(
     toYaml({ endpoints: [{ path: "/", input_headers: [], backends: [{ fallback: { collection: [], meta: {} } }] }] }),

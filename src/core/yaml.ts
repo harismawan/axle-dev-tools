@@ -24,6 +24,7 @@ import {
   Pair,
   parseAllDocuments,
   Scalar,
+  visit,
   YAMLMap,
   YAMLSeq,
 } from "yaml";
@@ -33,6 +34,7 @@ import {
   blockToken,
   hasPlaceholder,
   hasReservedCharacters,
+  hasTokens,
   interpolate,
   isFlowSafe,
   isPlainSafe,
@@ -267,6 +269,21 @@ function readScalar(node: Scalar, target: View | undefined, path: Path, context:
   return typePlain(logical, target);
 }
 
+/** A placeholder in an anchor or alias name (`&${A}`, `*${A}`): which value is meant depends on it. */
+function refusePlaceholderNames(doc: Document, tokens: readonly Token[]) {
+  visit(doc, {
+    Node(_key, node) {
+      const name = isAlias(node) ? node.source : (node as { anchor?: string }).anchor;
+      if (name !== undefined && hasTokens(name)) {
+        const written = `${isAlias(node) ? "*" : "&"}${unmaskSource(name, tokens)}`;
+        throw new LoadError(
+          `The anchor or alias ${written} is built from a placeholder, which this editor does not support`,
+        );
+      }
+    },
+  });
+}
+
 function resolveAlias(node: unknown, path: Path, context: ReadContext): unknown {
   if (!isAlias(node)) return node;
   context.expanded += 1;
@@ -316,7 +333,9 @@ function readMap(node: YAMLMap, target: View | undefined, path: Path, context: R
       // The field a placeholder key stands for is unknown, so every unquoted value under it is kept
       // exactly as written: axle types it by whatever field the key turns out to be.
       if (hasPlaceholder(textOf(pair.key))) {
-        noteMovedValue(pair.node, [...path, pair.key], context);
+        // Under a map's key (a header name, say) the value's type does not depend on the key.
+        const typed = target?.kind === "map" ? childView(target, out, pair.key) : undefined;
+        if (plainKind(typed) === "any") noteMovedValue(pair.node, [...path, pair.key], context);
         out[pair.key] = readUnderDynamicKey(pair.value, [...path, pair.key], context);
         continue;
       }
@@ -446,24 +465,6 @@ function readDynamicMap(node: YAMLMap, path: Path, context: ReadContext): JsonOb
   return out;
 }
 
-/** For each variable that appears in mapping keys, the text of those keys. */
-function keysByVariable(doc: Json): Map<string, string[]> {
-  const found = new Map<string, string[]>();
-  const visit = (value: Json) => {
-    if (Array.isArray(value)) value.forEach(visit);
-    else if (isObject(value)) {
-      for (const [key, child] of Object.entries(value)) {
-        for (const span of scanLogical(textOf(key))) {
-          if (!span.escape) (found.get(span.name) ?? found.set(span.name, []).get(span.name)!).push(textOf(key));
-        }
-        visit(child);
-      }
-    }
-  };
-  visit(doc);
-  return found;
-}
-
 /** For each variable that appears in mapping keys, the blocks (by path) whose keys use it. */
 function variablesInKeys(doc: Json): Map<string, Set<string>> {
   const found = new Map<string, Set<string>>();
@@ -558,6 +559,7 @@ function readYaml(source: string, options: { literal: boolean }): LoadResult {
     }
     if (doc.contents === null) return { ok: true, doc: {}, comments, expanded: 0, risks: [] };
 
+    if (!options.literal) refusePlaceholderNames(doc, masked.tokens);
     const context: ReadContext = {
       doc,
       structural: new Set(),
@@ -683,9 +685,15 @@ function blockKeepsDefaults(text: string): boolean {
   const indented = (value: string) => /^[ \t]/.test(value.split("\n").find(line => line !== "") ?? "");
   const visible = (value: string) =>
     /\S/.test(value) && value.split("\n").every(line => line === "" || /\S/.test(line));
+  // The chomping indicator is chosen from the line breaks at the end of the text as typed.
+  const trailing = (value: string) => /\n*$/.exec(value)![0].length;
   // A variable with no default may be unset (nothing pasted) or set to something.
   return [substitute(""), substitute("x")].every(
-    substituted => visible(text) && visible(substituted) && indented(text) === indented(substituted),
+    substituted =>
+      visible(text) &&
+      visible(substituted) &&
+      indented(text) === indented(substituted) &&
+      trailing(text) === trailing(substituted),
   );
 }
 
@@ -807,6 +815,8 @@ function jsonNumber(text: string): string | undefined {
 
 /** True when the value holds an unquoted placeholder, which JSON text cannot express. */
 export function hasRawPlaceholder(value: Json): boolean {
+  // A block's chomping (`|-`, `|+`) cannot be written in JSON either.
+  if (typeof value === "string" && isBlock(value)) return true;
   if (typeof value === "string") return isRaw(value) && jsonNumber(literalOf(textOf(value))) === undefined;
   if (Array.isArray(value)) return value.some(hasRawPlaceholder);
   return isObject(value) && Object.values(value).some(hasRawPlaceholder);
@@ -816,7 +826,7 @@ export function hasRawPlaceholder(value: Json): boolean {
 export function toJsonText(value: Json, indent = ""): string {
   if (typeof value === "string") {
     if (isRaw(value)) return jsonNumber(literalOf(textOf(value))) ?? JSON.stringify(textOf(value));
-    return JSON.stringify(value);
+    return JSON.stringify(textOf(value));
   }
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   const inner = `${indent}  `;
@@ -1041,7 +1051,6 @@ export function savingRisks(
   const uses = variableUses(source);
   const keyBlocks = variablesInKeys(doc);
   const keyVariables = new Set(keyBlocks.keys());
-  const keyTexts = keysByVariable(doc);
   /** Groups of key variables in which no two share a block. */
   const keyLayers = (candidates: string[]): string[][] => {
     const layers: { names: string[]; blocks: Set<string> }[] = [];
@@ -1113,19 +1122,25 @@ export function savingRisks(
       return !baseline.pairs.has(key) || baseline.pairs.get(key) !== reading.pairs.get(key);
     });
 
-  /** A lookup with `name` set to `probe` and every other variable ordinary. */
-  /** Whether setting `name` to `probe` (the others ordinary) leaves one of its keys empty or null. */
-  const emptiesKey = (name: string, probe: string | undefined) =>
-    (keyTexts.get(name) ?? []).some(key => {
-      let out = "";
-      let last = 0;
-      for (const span of scanLogical(key)) {
-        const own = span.op === ":-" && !probe ? span.arg : (probe ?? "");
-        out += key.slice(last, span.start) + (span.escape ? "$" : span.name === name ? own : neutral(span.name));
-        last = span.end;
-      }
-      return isNullText((out + key.slice(last)).trim());
-    });
+  /**
+   * The variables in `group` that make the file unreadable on their own with `probe`, found by
+   * splitting the group while it stays unreadable. The variable pasted last before the YAML error
+   * is split off first, so a single culprit costs a few readings. A group that is unreadable only
+   * through two members together yields neither.
+   */
+  const breakers = (group: string[], probe: string | undefined, reading?: Reading): string[] => {
+    if (group.length === 0 || outOfTime()) return [];
+    const chosen = new Set(group);
+    const result = reading ?? differ(name => (chosen.has(name) ? probe : neutral(name)));
+    if (result.readable) return [];
+    if (group.length === 1) return group;
+    const culprit = result.culprit !== undefined && chosen.has(result.culprit) ? result.culprit : undefined;
+    const halves =
+      culprit !== undefined
+        ? [[culprit], group.filter(name => name !== culprit)]
+        : [group.filter((_, position) => position % 2 === 0), group.filter((_, position) => position % 2 === 1)];
+    return halves.flatMap(half => breakers(half, probe));
+  };
 
   const risky = new Set<string>();
   const compared = new Set<string>();
@@ -1234,26 +1249,27 @@ export function savingRisks(
       // All at once first. Unset or empty variables in keys of the same block can make those keys
       // equal and the file unreadable; then the key variables go in layers with at most one per
       // block, each layer together with every other variable, so variables that only differ when
-      // unset together are still unset together.
-      let open = candidates.filter(name => !risky.has(name));
-      let readable = differ(name => (open.includes(name) ? probe : neutral(name))).readable;
-      if (!readable) {
-        // Key variables that make the file unreadable on their own are probed on their own; they
-        // would make every group they are in unreadable.
-        const breakers = open.filter(name => emptiesKey(name, probe));
-        for (const name of breakers) check([name], probe);
-        open = open.filter(name => !breakers.includes(name));
-        readable = breakers.length > 0 && differ(name => (open.includes(name) ? probe : neutral(name))).readable;
-      }
-      if (readable) {
+      // unset together are still unset together. A layer that is still unreadable has variables
+      // that break the file on their own (an empty key, a key that collides with a written one, a
+      // default that is not valid YAML); they are left out of it, since axle refuses the file with
+      // them unset anyway.
+      const open = candidates.filter(name => !risky.has(name));
+      const lookupFor = (group: string[]) => (name: string) => (group.includes(name) ? probe : neutral(name));
+      if (differ(lookupFor(open)).readable) {
         check(open, probe);
       } else {
         const others = open.filter(name => !keyVariables.has(name));
         const layers = keyLayers(open.filter(name => keyVariables.has(name)));
-        // The other variables also on their own: a key variable that is unset can make a layer
-        // unreadable by itself, which would hide what the others do together.
-        check(others, probe);
-        for (const layer of layers) check([...layer, ...others], probe);
+        if (layers.length === 0) layers.push([]);
+        for (const layer of layers) {
+          let group = [...layer, ...others];
+          const reading = differ(lookupFor(group));
+          if (!reading.readable) {
+            const broken = breakers(group, probe, reading);
+            group = group.filter(name => !broken.includes(name));
+          }
+          check(group, probe);
+        }
       }
       recheck(
         candidates.filter(name => risky.has(name)),

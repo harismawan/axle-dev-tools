@@ -142,6 +142,23 @@ test("many anchored placeholders are each marked, not turned into one whole-file
   expect(risks.every(risk => risk.values.length === 1 && !risk.wholeFile)).toBe(true);
 });
 
+test("a variable that only breaks the file when unset is set aside, whatever the reason", () => {
+  const pair = "          k0: [\n            a,\n            ${D}${A}\n          ]\n";
+  for (const extra of [
+    `          "\${A}": v\n`,
+    "          env${E}: 1\n          env: 2\n        extra_headers:\n          X-${A:-a}: v\n",
+    "          bin: ${E:-!!binary} YWJj\n",
+  ]) {
+    const { risks } = open(`response_headers:\n  \${HDR}: v\n${BASE}        fallback:\n${pair}${extra}`);
+    expect(risks.map(risk => risk.name)).toEqual(expect.arrayContaining(["A", "D"]));
+  }
+});
+
+test("a placeholder value on the next line under a header name is not marked", () => {
+  const { risks } = open(`response_headers:\n  X-\${K:-a}:\n    \${X:-v}\n${BASE}`);
+  expect(risks).toEqual([]);
+});
+
 test("stopped early, places already found stay marked beside the whole-file warning", () => {
   const text = `name: &n "p \${ENV}"\n${BASE}        group: &g "q \${ENV}"\n        url_pattern: "\${OTHER}"\n`;
   const loaded = loadYaml(text);
