@@ -501,10 +501,35 @@ test("a typed block with a character axle rejects literally is written quoted, w
 test("variables the time budget did not reach are reported, never assumed safe", () => {
   const text = 'name: "${A}"\nlogging:\n  level: "${B}"\n';
   expect(savingRisks(text, load(text))).toEqual([]);
-  expect(savingRisks(text, load(text), [], 0)).toEqual([
+  expect(savingRisks(text, load(text), [], { ms: 0 })).toEqual([
     { name: "A", values: [] },
     { name: "B", values: [] },
   ]);
+});
+
+test("whitespace-only multi-line text is written quoted, not as a block", () => {
+  for (const text of ["  \n", "a\n \nb", " \n\t\n"]) {
+    const written = toYaml({ name: text });
+    expect(written.startsWith('name: "')).toBe(true);
+    expect(load(written).name).toBe(text);
+  }
+  expect(toYaml({ name: "a\n\nb" })).toBe("name: |-\n  a\n\n  b\n");
+});
+
+test("a block whose default would change its indentation or leave it blank is written quoted", () => {
+  expect(toYaml({ name: asBlock("${X:-  d}", "-") })).toBe('name: "${X:-  d}"\n');
+  expect(toYaml({ name: asBlock("${X:-}\n", "") })).toBe('name: "${X:-}\\n"\n');
+  expect(toYaml({ name: asBlock("${X:-d}\n", "") })).toBe("name: |\n  ${X:-d}\n");
+});
+
+test("a merge key under a placeholder key keeps the merged values as written", () => {
+  const text = "request_headers: &d\n  X-A: a\n${SECTION}:\n  <<: *d\n  X-Build: 0x1F\n";
+  expect(toYaml(load(text))).toBe('request_headers:\n  X-A: "a"\n${SECTION}:\n  X-A: a\n  X-Build: 0x1F\n');
+});
+
+test("a tag whose content is not a value of that type is kept as written", () => {
+  const text = "endpoints:\n  - path: /a\n    backends:\n      - fallback:\n          k: !!int 5.0\n";
+  expect(toYaml(load(text))).toContain("          k: !!int 5.0\n");
 });
 
 test("empty lists and maps are written inline", () => {

@@ -276,3 +276,51 @@ test("placeholders in rare positions are flagged or kept exactly", () => {
   }
   expect(silent).toEqual([]);
 });
+
+// --- Fifth review -------------------------------------------------------------------------------
+
+const FB = be("        fallback:\n");
+
+test("fifth-review cases are flagged, refused, shown as errors, or kept exactly", () => {
+  const cases: [string, string, Record<string, string>][] = [
+    [
+      "unset together, one also in a key",
+      FB + '          k0: [\n            a,\n            ${D}${A}\n          ]\n          "x-${A}": v\n',
+      {},
+    ],
+    [
+      "unset together, a default in a key",
+      "server:\n  trusted_proxies: [\n    127.0.0.1/32,\n    ${NET}${MASK}\n  ]\nresponse_headers:\n  X-${NET:-none}: v\n" +
+        BASE,
+      {},
+    ],
+    [
+      "lone dash next to other variables",
+      'name: "${NAME:-edge}"\n' + FB + "          k:\n            ${X}\n",
+      { X: "-" },
+    ],
+    ["whitespace-only multi-line text", 'name: "  \\n"\n' + BASE, {}],
+    ["whitespace lines with a tab", 'name: " \\n\\t\\n"\n' + BASE, {}],
+    [
+      "merge under a placeholder key",
+      "request_headers: &d\n  X-A: a\n${SECTION}:\n  <<: *d\n  X-Build: 0x1F\n" + BASE,
+      { SECTION: "response_headers" },
+    ],
+    ["null tag with content", be("        group: !!null x\n"), {}],
+    ["int tag on a float in free-form JSON", FB + "          k: !!int 5.0\n", {}],
+  ];
+  const silent: string[] = [];
+  for (const [label, input, env] of cases) {
+    const loaded = loadYaml(input);
+    if (!loaded.ok) continue;
+    const before = axleLoad(dump, input, env);
+    const after = axleLoad(dump, toYaml(loaded.doc), env);
+    const same =
+      before.ok === after.ok && JSON.stringify(before.ok && before.config) === JSON.stringify(after.ok && after.config);
+    const shown =
+      riskIssues(loaded.doc, loaded.risks).length +
+      validate(loaded.doc).filter(issue => issue.severity === "error").length;
+    if (!same && shown === 0) silent.push(label);
+  }
+  expect(silent).toEqual([]);
+});

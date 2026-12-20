@@ -4,7 +4,7 @@ import { raw } from "./raw";
 import { riskIssues } from "./risk";
 import type { JsonObject } from "./types";
 import { formatPath } from "./types";
-import { loadYaml } from "./yaml";
+import { loadYaml, savingRisks } from "./yaml";
 
 const BASE = "endpoints:\n  - path: /a\n    backends:\n      - hosts: [http://h:1]\n";
 
@@ -100,4 +100,46 @@ test("a merge key next to a placeholder key is a whole-file risk", () => {
   const { doc, risks } = open(`request_headers: &d\n  X-A: a\nresponse_headers:\n  <<: *d\n  \${K}: v\n${BASE}`);
   expect(risks).toEqual([{ name: "K", values: [] }]);
   expect(warnings(doc, risks)).toHaveLength(1);
+});
+
+test("variables that differ only when unset together are caught when one is also in a key", () => {
+  const { risks } = open(
+    `${BASE}        fallback:\n          k0: [\n            a,\n            \${D}\${A}\n          ]\n          "x-\${A}": v\n`,
+  );
+  expect(risks.map(risk => risk.name).sort()).toEqual(["A", "D"]);
+});
+
+test("a lone dash is probed exactly even next to other variables", () => {
+  const { risks } = open(`name: "\${NAME:-edge}"\n${BASE}        fallback:\n          k:\n            \${X}\n`);
+  expect(risks.map(risk => risk.name)).toEqual(["X"]);
+});
+
+test("stopped early, a variable already found risky also gets the whole-file warning", () => {
+  // `ENV` changes two places; stopped after any number of checks, either both are found or the
+  // warning covers the whole file.
+  const text = `name: "a\n  \${ENV}\n  c"\n${BASE}        group: &g "p \${ENV}"\n`;
+  const loaded = loadYaml(text);
+  if (!loaded.ok) throw new Error("not opened");
+  const full = savingRisks(text, loaded.doc);
+  expect(full[0]!.values).toHaveLength(2);
+  for (let checks = 0; checks < 60; checks++) {
+    const partial = savingRisks(text, loaded.doc, [], { checks });
+    if (JSON.stringify(partial) !== JSON.stringify(full)) expect(partial).toEqual([{ name: "ENV", values: [] }]);
+  }
+});
+
+test("a lone dash is tried exactly for every free-form value that is a whole placeholder", () => {
+  const { risks } = open(
+    `${BASE}        fallback:\n          k:\n            \${X}\n          j:\n            \${Y}\n`,
+  );
+  expect(risks.map(risk => risk.name).sort()).toEqual(["X", "Y"]);
+});
+
+test("variables unset together are still unset together when keys force layered probing", () => {
+  // Two key variables in one block cannot both be unset (the keys would collide), so the probe
+  // falls back to layers; `D` and `A` must still be unset together in one of them.
+  const { risks } = open(
+    `${BASE}        fallback:\n          k0: [\n            a,\n            \${D}\${A}\n          ]\n          "x-\${A}": v\n          "x-\${B}": v\n`,
+  );
+  expect(risks.map(risk => risk.name)).toEqual(expect.arrayContaining(["A", "D"]));
 });
